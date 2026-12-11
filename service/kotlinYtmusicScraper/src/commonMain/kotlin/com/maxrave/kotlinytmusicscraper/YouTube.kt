@@ -919,6 +919,11 @@ class YouTube {
             ytMusic.checkForFdroidUpdate().body<FdroidResponse>()
         }
 
+    suspend fun getAiArtistBlocklist(): Result<String> =
+        runCatching {
+            ytMusic.aiArtistBlocklist().bodyAsText()
+        }
+
     /**
      * SHA-256 of our release signing certificates: F-Droid ships the APK we sign, so it pins our keys.
      * The field is either one inline value or a YAML list (`- <hex>` per line), e.g. after a key rotation.
@@ -1620,6 +1625,29 @@ class YouTube {
                             ),
                         ]
                     }.joinToString("")
+
+            nativePlaybackClient()?.let { client ->
+                val native = ytMusic.nativePlayer(client, videoId, visitorData(), cpn).body<PlayerResponse>()
+                check(native.playabilityStatus.status == "OK") {
+                    native.playabilityStatus.reason ?: "This track is unavailable to the iOS playback client"
+                }
+                val stream = native.streamingData
+                check(stream?.hlsManifestUrl != null || stream?.adaptiveFormats?.any { !it.url.isNullOrEmpty() } == true) {
+                    "No AAC or HLS stream is available for this track"
+                }
+                val thumb = native.videoDetails?.thumbnail?.thumbnails?.firstOrNull()
+                val type = if (thumb != null && thumb.width == thumb.height) MediaType.Song else MediaType.Video
+                // Signed in: YouTube Music's own client adds the Premium 256 kbps renditions, the
+                // way PipePipe supplements its configured client with WEB_REMIX.
+                val premium = premiumAudioFormats(ytMusic, videoId)
+                val merged =
+                    if (premium.isEmpty() || stream == null) {
+                        native
+                    } else {
+                        native.copy(streamingData = stream.copy(adaptiveFormats = premium + stream.adaptiveFormats))
+                    }
+                return@runCatching Triple(cpn, merged, type)
+            }
 
             var decodedSigResponse: PlayerResponse? = null
             val tempRes =

@@ -424,6 +424,17 @@ class Ytmusic {
             parameter("prettyPrint", false)
         }
 
+    internal suspend fun nativePlayer(client: YouTubeClient, videoId: String, visitor: String?, cpn: String) =
+        httpClient.post("https://www.youtube.com/youtubei/v1/player") {
+            contentType(ContentType.Application.Json)
+            header(HttpHeaders.UserAgent, client.userAgent)
+            header("X-YouTube-Client-Name", client.xClientName.toString())
+            header("X-YouTube-Client-Version", client.clientVersion)
+            setBody(PlayerBody(context = client.toContext(locale, visitor), videoId = videoId,
+                playlistId = null, cpn = cpn, playbackContext = PlayerBody.PlaybackContext()))
+            parameter("prettyPrint", false)
+        }
+
     suspend fun noLogInPlayer(
         videoId: String,
         cookie: String,
@@ -731,6 +742,12 @@ class Ytmusic {
     suspend fun fdroidMetadata() =
         httpClient.get(
             "https://raw.githubusercontent.com/f-droid/fdroiddata/master/metadata/com.maxrave.simpmusic.yml",
+        )
+
+    /** AiSList's high-confidence list of AI channels, one `@handle` per line (CC BY-NC 4.0). */
+    suspend fun aiArtistBlocklist() =
+        httpClient.get(
+            "https://raw.githubusercontent.com/Override92/AiSList/main/AiSList/aislist_blocklist.txt",
         )
 
     suspend fun playlist(playlistId: String) =

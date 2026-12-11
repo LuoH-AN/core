@@ -89,6 +89,7 @@ internal class StreamRepositoryImpl(
         isDownloading: Boolean,
         isVideo: Boolean,
         muxed: Boolean,
+        audioMimeType: String?,
     ): Flow<String?> =
         flow {
             val itag =
@@ -168,16 +169,31 @@ internal class StreamRepositoryImpl(
                             ?: formatList.find { it.itag == ITAG.VIDEO_360P }
                             ?: formatList.find { !it.isAudio && it.url.isNullOrEmpty().not() }
                     val audioTwinItag = ITAG.highQualityTwinOf(itag)
+                    val compatibleAudio =
+                        if (audioMimeType == null) {
+                            formatList
+                        } else {
+                            formatList.filter { it.isAudio && it.mimeType?.startsWith(audioMimeType) == true }
+                        }
                     val audioFormat =
-                        formatList.find { it.itag == itag }
-                            ?: audioTwinItag?.let { twin -> formatList.find { it.itag == twin } }
-                            ?: formatList.find { it.isAudio && it.url.isNullOrEmpty().not() }
+                        compatibleAudio.find { it.itag == itag }
+                            ?: audioTwinItag?.let { twin -> compatibleAudio.find { it.itag == twin } }
+                            ?: if (audioMimeType == null) {
+                                compatibleAudio.find { it.isAudio }
+                            } else {
+                                // Compatible formats can be ordered with the lowest bitrate first.
+                                compatibleAudio.maxByOrNull { it.bitrate ?: 0 }
+                            }
                     var format =
                         if (isVideo) {
                             videoFormat
                         } else {
                             audioFormat
                         }
+                    if (format == null && audioMimeType != null && !isVideo && !muxed) {
+                        format = compatibleAudio.maxByOrNull { it.bitrate ?: 0 }
+                        if (format == null) { emit(null); return@onSuccess }
+                    }
                     if (format == null) {
                         format = formatList.lastOrNull { it.url.isNullOrEmpty().not() }
                     }
