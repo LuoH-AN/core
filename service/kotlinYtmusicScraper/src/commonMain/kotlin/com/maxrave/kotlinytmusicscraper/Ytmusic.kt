@@ -1,6 +1,8 @@
 package com.maxrave.kotlinytmusicscraper
 
 import com.maxrave.domain.extension.now
+import com.maxrave.kotlinytmusicscraper.cipher.FaradayCipherEngine
+import com.maxrave.kotlinytmusicscraper.cipher.decipherWebAudioFormats
 import com.maxrave.kotlinytmusicscraper.extractor.Extractor
 import com.maxrave.kotlinytmusicscraper.models.Context
 import com.maxrave.kotlinytmusicscraper.models.SongItem
@@ -27,14 +29,16 @@ import com.maxrave.kotlinytmusicscraper.models.body.PerformCommentActionBody
 import com.maxrave.kotlinytmusicscraper.models.body.PlayerBody
 import com.maxrave.kotlinytmusicscraper.models.body.SearchBody
 import com.maxrave.kotlinytmusicscraper.models.response.DownloadProgress
+import com.maxrave.kotlinytmusicscraper.models.response.PlayerResponse
 import com.maxrave.kotlinytmusicscraper.models.response.RemoteConfig
-import com.maxrave.kotlinytmusicscraper.utils.parseCookieString
-import com.maxrave.kotlinytmusicscraper.utils.sha1
+import com.maxrave.kotlinytmusicscraper.utils.YOUTUBE_MUSIC_ORIGIN
+import com.maxrave.kotlinytmusicscraper.utils.youtubeMusicAuthorization
 import com.maxrave.ktorext.curl.CurlLogger
 import com.maxrave.ktorext.encoding.brotli
 import com.maxrave.ktorext.getEngine
 import com.maxrave.logger.Logger
 import io.ktor.client.HttpClient
+import io.ktor.client.call.body
 import io.ktor.client.engine.ProxyConfig
 import io.ktor.client.plugins.ClientRequestException
 import io.ktor.client.plugins.HttpRedirect
@@ -133,7 +137,6 @@ class Ytmusic {
     var cookie: String? = null
         set(value) {
             field = value
-            cookieMap = if (value == null) emptyMap() else parseCookieString(value)
             extractor.logIn(value)
         }
 
@@ -150,8 +153,6 @@ class Ytmusic {
     // empty, TIDAL metadata lookups fail silently until the first successful fetch.
     var tidalClientId: String = ""
     var tidalClientSecret: String = ""
-
-    private var cookieMap = emptyMap<String, String>()
 
     var proxy: ProxyConfig? = null
         set(value) {
@@ -228,7 +229,6 @@ class Ytmusic {
 
     internal fun HttpRequestBuilder.mask(value: String = "*") = header("X-Goog-FieldMask", value)
 
-    @OptIn(ExperimentalTime::class)
     private fun HttpRequestBuilder.ytClient(
         client: YouTubeClient,
         setLogin: Boolean = false,
@@ -244,37 +244,24 @@ class Ytmusic {
             pageId?.let {
                 append("X-Goog-Pageid", it)
             }
-            append("x-origin", "https://music.youtube.com")
+            append("x-origin", YOUTUBE_MUSIC_ORIGIN)
             if (client.referer != null && isUsingReferer) {
                 append("Referer", client.referer)
             }
             if (setLogin) {
                 val cookie = customCookie ?: this@Ytmusic.cookie
                 cookie?.let { cookie ->
-                    append("Cookie", cookie)
-                    if ("SAPISID" !in cookieMap || "__Secure-3PAPISID" !in cookieMap) return@let
-                    val currentTime = now().toInstant(TimeZone.currentSystemDefault()).epochSeconds / 1000
-                    val sapisidCookie = cookieMap["SAPISID"] ?: cookieMap["__Secure-3PAPISID"]
-                    val sapisidHash = sha1("$currentTime $sapisidCookie https://music.youtube.com")
-                    Logger.d(TAG, "SAPI SID Hash: SAPISIDHASH ${currentTime}_$sapisidHash")
-                    append("Authorization", "SAPISIDHASH ${currentTime}_$sapisidHash")
+                    append(HttpHeaders.Cookie, cookie)
+                    youtubeMusicAuthorization(cookie)?.let { authorization ->
+                        append(HttpHeaders.Origin, YOUTUBE_MUSIC_ORIGIN)
+                        append(HttpHeaders.Authorization, authorization)
+                    }
                 }
             }
         }
         userAgent(client.userAgent)
         parameter("prettyPrint", false)
     }
-
-    @OptIn(ExperimentalTime::class)
-    internal fun getAuthorizationHeader(): String? =
-        cookie?.let { cookie ->
-            if ("SAPISID" !in cookieMap || "__Secure-3PAPISID" !in cookieMap) null
-            val currentTime = now().toInstant(TimeZone.currentSystemDefault()).epochSeconds / 1000
-            val sapisidCookie = cookieMap["SAPISID"] ?: cookieMap["__Secure-3PAPISID"]
-            val sapisidHash = sha1("$currentTime $sapisidCookie https://music.youtube.com")
-            Logger.d(TAG, "SAPI SID Hash: SAPISIDHASH ${currentTime}_$sapisidHash")
-            "SAPISIDHASH ${currentTime}_$sapisidHash"
-        }
 
     fun getNewPipePlayer(videoId: String): List<Pair<Int, String>> = extractor.newPipePlayer(videoId)
 
@@ -520,6 +507,38 @@ class Ytmusic {
 //                        null
 //                    },
             ),
+        )
+    }
+
+    internal suspend fun uploadedTrackPlayer(
+        videoId: String,
+        playlistId: String?,
+        cpn: String,
+    ): PlayerResponse {
+        val session = Triple(cookie, authUser, pageId)
+        check(session.first?.let { youtubeMusicAuthorization(it) } != null) { "Sign in to YouTube Music to play this upload" }
+
+        val cipherEngine = extractor.playbackCipherEngine
+        val playerInfo = cipherEngine.playerInfo()
+        check(session == Triple(cookie, authUser, pageId)) { "YouTube account changed while resolving the upload" }
+        val response = player(WEB_REMIX, videoId, playlistId, cpn, playerInfo?.signatureTimestamp).body<PlayerResponse>()
+        check(response.playabilityStatus.status == "OK") {
+            response.playabilityStatus.reason ?: "YouTube Music could not play this upload (${response.playabilityStatus.status})"
+        }
+
+        val streamingData = checkNotNull(response.streamingData) { "YouTube Music returned no stream for this upload" }
+        val audioFormats =
+            (streamingData.adaptiveFormats + streamingData.formats.orEmpty()).decipherWebAudioFormats { signatures, nParameters ->
+                if (playerInfo != null) {
+                    cipherEngine.decode(playerInfo.playerId, signatures, nParameters)
+                } else {
+                    FaradayCipherEngine.DecodeResult(emptyMap(), emptyMap())
+                }
+            }
+        check(audioFormats.isNotEmpty()) { "YouTube Music returned no playable audio for this upload" }
+        check(session == Triple(cookie, authUser, pageId)) { "YouTube account changed while resolving the upload" }
+        return response.copy(
+            streamingData = streamingData.copy(hlsManifestUrl = null, formats = emptyList(), adaptiveFormats = audioFormats),
         )
     }
 

@@ -1,9 +1,12 @@
 package com.maxrave.kotlinytmusicscraper.extractor
 
+import com.maxrave.kotlinytmusicscraper.cipher.FaradayCipherEngine
 import com.maxrave.kotlinytmusicscraper.models.SongItem
 import com.maxrave.kotlinytmusicscraper.models.response.DownloadProgress
 
 expect class Extractor() {
+    internal val playbackCipherEngine: FaradayCipherEngine
+
     fun init()
 
     fun logIn(cookie: String?)

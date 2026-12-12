@@ -16,6 +16,7 @@ import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.data.model.browse.album.Track
 import com.maxrave.domain.data.player.GenericCommandButton
 import com.maxrave.domain.mediaservice.handler.RepeatState
+import com.maxrave.domain.utils.MusicVideoType
 import com.maxrave.domain.utils.connectArtists
 import com.maxrave.domain.utils.toListName
 import com.maxrave.media3.R
@@ -49,7 +50,9 @@ fun MediaItem?.toSongEntity(): SongEntity? =
 @JvmName("MediaItemtoSongEntity")
 @UnstableApi
 fun SongEntity.toMediaItem(): MediaItem {
-    val isSong = (this.thumbnails?.contains("w544") == true && this.thumbnails?.contains("h544") == true)
+    val isSong =
+        MusicVideoType.isUploadedTrack(videoType, albumId) ||
+            (this.thumbnails?.contains("w544") == true && this.thumbnails?.contains("h544") == true)
     return MediaItem
         .Builder()
         .setMediaId(this.videoId)
@@ -71,20 +74,19 @@ fun SongEntity.toMediaItem(): MediaItem {
 @JvmName("TracktoMediaItem")
 @UnstableApi
 fun Track.toMediaItem(): MediaItem {
+    val thumbnail = thumbnails?.lastOrNull()
     var thumbUrl =
-        this.thumbnails?.last()?.url
-            ?: "http://i.ytimg.com/vi/${this.videoId}/maxresdefault.jpg"
+        thumbnail?.url ?: "http://i.ytimg.com/vi/${this.videoId}/maxresdefault.jpg"
     if (thumbUrl.contains("w120")) {
         thumbUrl = Regex("([wh])120").replace(thumbUrl, "$1544")
     }
     val artistName: String = this.artists.toListName().connectArtists()
     val isSong =
-        (
-            this.thumbnails?.last()?.height != 0 &&
-                this.thumbnails?.last()?.height == this.thumbnails?.last()?.width &&
-                this.thumbnails?.last()?.height != null
-        ) &&
-            (!thumbUrl.contains("hq720") && !thumbUrl.contains("maxresdefault"))
+        MusicVideoType.isUploadedTrack(videoType, album?.id) ||
+            (
+                thumbnail != null && thumbnail.height != 0 && thumbnail.height == thumbnail.width &&
+                    !thumbUrl.contains("hq720") && !thumbUrl.contains("maxresdefault")
+            )
     return MediaItem
         .Builder()
         .setMediaId(this.videoId)

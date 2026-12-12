@@ -3,14 +3,13 @@
 package com.maxrave.kotlinytmusicscraper
 
 import com.maxrave.kotlinytmusicscraper.cipher.FaradayCipherEngine
+import com.maxrave.kotlinytmusicscraper.cipher.decipherWebAudioFormats
 import com.maxrave.kotlinytmusicscraper.models.YouTubeClient.Companion.WEB_REMIX
 import com.maxrave.kotlinytmusicscraper.models.response.PlayerResponse
 import com.maxrave.ktorext.getEngine
 import com.maxrave.logger.Logger
 import io.ktor.client.HttpClient
 import io.ktor.client.call.body
-import io.ktor.http.URLBuilder
-import io.ktor.http.parseQueryString
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Runnable
@@ -64,7 +63,7 @@ private object QuickJsThread : CoroutineDispatcher() {
     }
 }
 
-private val engine by lazy { FaradayCipherEngine(HttpClient(getEngine()), QuickJsThread) }
+internal val webAudioCipherEngine by lazy { FaradayCipherEngine(HttpClient(getEngine()), QuickJsThread) }
 
 /**
  * What PipePipe's YoutubeStreamExtractor does for a signed-in account (fetchWebRemixJsonPlayer +
@@ -79,35 +78,15 @@ internal actual suspend fun premiumAudioFormats(
 ): List<PlayerResponse.StreamingData.Format> {
     if (ytMusic.cookie.isNullOrEmpty()) return emptyList()
     return try {
-        val info = engine.playerInfo() ?: return emptyList()
+        val info = webAudioCipherEngine.playerInfo() ?: return emptyList()
         val cpn = (1..16).map { CPN_ALPHABET[Random.nextInt(CPN_ALPHABET.length)] }.joinToString("")
         val response = ytMusic.player(WEB_REMIX, videoId, null, cpn, info.signatureTimestamp).body<PlayerResponse>()
         if (response.playabilityStatus.status != "OK") return emptyList()
         val premium = response.streamingData?.adaptiveFormats.orEmpty().filter { it.itag in PREMIUM_ITAGS }
         if (premium.isEmpty()) return emptyList()
 
-        class Parts(
-            val format: PlayerResponse.StreamingData.Format,
-            val baseUrl: String,
-            val signature: String?,
-            val signatureParameter: String,
-        )
-        val parts =
-            premium.mapNotNull { format ->
-                val cipher = format.signatureCipher?.let { parseQueryString(it) }
-                val baseUrl = format.url ?: cipher?.get("url") ?: return@mapNotNull null
-                Parts(format, baseUrl, cipher?.get("s"), cipher?.get("sp") ?: "signature")
-            }
-        val nParameters = parts.mapNotNull { URLBuilder(it.baseUrl).parameters["n"] }
-        val decoded = engine.decode(info.playerId, parts.mapNotNull { it.signature }, nParameters)
-        parts.mapNotNull { part ->
-            val url = URLBuilder(part.baseUrl)
-            if (part.signature != null) {
-                url.parameters[part.signatureParameter] = decoded.signatures[part.signature] ?: return@mapNotNull null
-            }
-            url.parameters["n"]?.let { n -> url.parameters["n"] = decoded.nParameters[n] ?: return@mapNotNull null }
-            url.parameters["cpn"] = cpn
-            part.format.copy(url = url.buildString(), signatureCipher = null)
+        premium.decipherWebAudioFormats(cpn) { signatures, nParameters ->
+            webAudioCipherEngine.decode(info.playerId, signatures, nParameters)
         }.also { Logger.d(TAG, "$videoId: premium itags ${it.map { f -> f.itag }}") }
     } catch (cancelled: CancellationException) {
         throw cancelled

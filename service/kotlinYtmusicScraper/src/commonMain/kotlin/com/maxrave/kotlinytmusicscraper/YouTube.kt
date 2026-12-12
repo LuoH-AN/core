@@ -4,6 +4,7 @@ import com.eygraber.uri.toKmpUri
 import com.maxrave.common.ITAG
 import com.maxrave.domain.data.model.radiobuilder.RadioBuilder
 import com.maxrave.domain.data.model.radiobuilder.RadioSeed
+import com.maxrave.domain.utils.MusicVideoType
 import com.maxrave.kotlinytmusicscraper.YouTube.Companion.DEFAULT_VISITOR_DATA
 import com.maxrave.kotlinytmusicscraper.extension.toListFormat
 import com.maxrave.kotlinytmusicscraper.extractor.ExtractSource
@@ -1625,6 +1626,7 @@ class YouTube {
         playlistId: String? = null,
         noLogIn: Boolean = false,
         preferredAudioLanguage: String? = null,
+        isUploadedTrack: Boolean = false,
     ): Result<Triple<String?, PlayerResponse, MediaType>> =
         runCatching {
             val cpn =
@@ -1637,6 +1639,14 @@ class YouTube {
                             ),
                         ]
                     }.joinToString("")
+
+            suspend fun resolveUpload(): Triple<String, PlayerResponse, MediaType> {
+                check(!noLogIn) { "Playing a private upload requires a signed-in YouTube Music session" }
+                val response = ytMusic.uploadedTrackPlayer(videoId, playlistId, cpn)
+                ExtractSource.record(videoId, "YouTube Music · Upload")
+                return Triple(cpn, response, MediaType.Song)
+            }
+            if (isUploadedTrack) return@runCatching resolveUpload()
 
             nativePlaybackClient()?.let { client ->
                 val native = ytMusic.nativePlayer(client, videoId, visitorData(), cpn).body<PlayerResponse>()
@@ -1732,6 +1742,8 @@ class YouTube {
                                 ),
                         )
                     }
+
+            if (MusicVideoType.isUploadedTrack(tempRes.videoDetails?.musicVideoType)) return@runCatching resolveUpload()
 
             // A live broadcast has no fixed-length formats to decode: it plays from one HLS
             // playlist. videoDetails is present even on a response this client was refused, so the

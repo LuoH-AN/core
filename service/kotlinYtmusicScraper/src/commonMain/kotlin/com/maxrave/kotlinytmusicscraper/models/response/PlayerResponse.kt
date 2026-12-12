@@ -42,7 +42,7 @@ data class PlayerResponse(
     data class StreamingData(
         val hlsManifestUrl: String?,
         val formats: List<Format>?,
-        val adaptiveFormats: List<Format>,
+        val adaptiveFormats: List<Format> = emptyList(),
         val expiresInSeconds: Int,
         val serverAbrStreamingUrl: String? = null,
     ) {

@@ -6,6 +6,7 @@ import com.maxrave.domain.data.model.browse.album.Track
 import com.maxrave.domain.data.model.cookie.CookieItem
 import com.maxrave.domain.data.player.GenericMediaItem
 import com.maxrave.domain.data.player.GenericMediaMetadata
+import com.maxrave.domain.utils.MusicVideoType
 import com.maxrave.domain.utils.connectArtists
 import com.maxrave.domain.utils.toListName
 import kotlinx.datetime.DateTimeUnit
@@ -69,7 +70,9 @@ fun GenericMediaItem.toSongEntity(): SongEntity =
     )
 
 fun SongEntity.toGenericMediaItem(): GenericMediaItem {
-    val isSong = (this.thumbnails?.contains("w544") == true && this.thumbnails.contains("h544"))
+    val isSong =
+        MusicVideoType.isUploadedTrack(videoType, albumId) ||
+            (this.thumbnails?.contains("w544") == true && this.thumbnails.contains("h544"))
     return GenericMediaItem(
         mediaId = this.videoId,
         uri = this.videoId,
@@ -86,20 +89,19 @@ fun SongEntity.toGenericMediaItem(): GenericMediaItem {
 }
 
 fun Track.toGenericMediaItem(): GenericMediaItem {
+    val thumbnail = thumbnails?.lastOrNull()
     var thumbUrl =
-        this.thumbnails?.last()?.url
-            ?: "http://i.ytimg.com/vi/${this.videoId}/maxresdefault.jpg"
+        thumbnail?.url ?: "http://i.ytimg.com/vi/${this.videoId}/maxresdefault.jpg"
     if (thumbUrl.contains("w120")) {
         thumbUrl = Regex("([wh])120").replace(thumbUrl, "$1544")
     }
     val artistName: String = this.artists.toListName().connectArtists()
     val isSong =
-        (
-            this.thumbnails?.last()?.height != 0 &&
-                this.thumbnails?.last()?.height == this.thumbnails?.last()?.width &&
-                this.thumbnails?.last()?.height != null
-        ) &&
-            (!thumbUrl.contains("hq720") && !thumbUrl.contains("maxresdefault"))
+        MusicVideoType.isUploadedTrack(videoType, album?.id) ||
+            (
+                thumbnail != null && thumbnail.height != 0 && thumbnail.height == thumbnail.width &&
+                    !thumbUrl.contains("hq720") && !thumbUrl.contains("maxresdefault")
+            )
     return GenericMediaItem(
         mediaId = this.videoId,
         uri = this.videoId,

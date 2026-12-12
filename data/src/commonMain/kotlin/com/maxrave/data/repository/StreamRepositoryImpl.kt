@@ -16,6 +16,7 @@ import com.maxrave.domain.extension.now
 import com.maxrave.domain.extension.plusSeconds
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.repository.StreamRepository
+import com.maxrave.domain.utils.MusicVideoType
 import com.maxrave.domain.utils.Resource
 import com.maxrave.kotlinytmusicscraper.YouTube
 import com.maxrave.kotlinytmusicscraper.models.MediaType
@@ -44,6 +45,9 @@ internal class StreamRepositoryImpl(
 
     override fun getExtractSource(videoId: String): String? = youTube.getExtractSource(videoId)
 
+    private suspend fun isUploadedTrack(videoId: String): Boolean =
+        localDataSource.getSong(videoId)?.let { song -> MusicVideoType.isUploadedTrack(song.videoType, song.albumId) } == true
+
     override suspend fun updateFormat(videoId: String) {
         localDataSource.getNewFormat(videoId)?.let { oldFormat ->
             Logger.d("Stream", "oldFormatExpired: ${oldFormat.expiredTime}")
@@ -51,7 +55,7 @@ internal class StreamRepositoryImpl(
             Logger.d("Stream", "isExpired: ${oldFormat.expiredTime.isBefore(now())}")
             if (oldFormat.expiredTime.isBefore(now())) {
                 youTube
-                    .player(videoId)
+                    .player(videoId, isUploadedTrack = isUploadedTrack(videoId))
                     .onSuccess { triple ->
                         val response = triple.second
                         localDataSource.updateNewFormat(
@@ -92,6 +96,11 @@ internal class StreamRepositoryImpl(
         audioMimeType: String?,
     ): Flow<String?> =
         flow {
+            val isUpload = isUploadedTrack(videoId)
+            if (isUpload && (isVideo || muxed)) {
+                emit(null)
+                return@flow
+            }
             val itag =
                 if (isDownloading) {
                     QUALITY.itagOf(dataStoreManager.downloadQuality.first())
@@ -118,6 +127,7 @@ internal class StreamRepositoryImpl(
                     videoId,
                     noLogIn = muxed,
                     preferredAudioLanguage = dataStoreManager.preferredAudioLanguage.first(),
+                    isUploadedTrack = isUpload,
                 )
                 .onSuccess { data ->
                     val response = data.second
@@ -175,11 +185,9 @@ internal class StreamRepositoryImpl(
                         formatList.filter { it.isAudio && it.mimeType?.startsWith(audioMimeType) == true }
                     val audioFormat =
                         if (audioMimeType == null) {
-                            formatList.find { it.itag == itag } ?: if (audioTwinItag != null) {
-                                formatList.find { it.itag == audioTwinItag }
-                            } else {
-                                formatList.find { it.isAudio && it.url.isNullOrEmpty().not() }
-                            }
+                            formatList.find { it.itag == itag }
+                                ?: audioTwinItag?.let { twin -> formatList.find { it.itag == twin } }
+                                ?: formatList.find { it.isAudio }
                         } else {
                             // The decodable list rarely holds the chosen itag (Opus 251/774 are not AAC), and its
                             // first entry is the lowest rate (139, ~48 kbps). Without an exact match, take the best.

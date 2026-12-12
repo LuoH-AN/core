@@ -1,6 +1,7 @@
 package com.maxrave.domain.utils
 
 import com.maxrave.domain.data.model.streams.YouTubeWatchEndpoint.WatchEndpointMusicSupportedConfigs.WatchEndpointMusicConfig.Companion.MUSIC_VIDEO_TYPE_ATV
+import com.maxrave.domain.data.model.streams.YouTubeWatchEndpoint.WatchEndpointMusicSupportedConfigs.WatchEndpointMusicConfig.Companion.MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK
 
 /**
  * YouTube says what a track actually is in exactly one place —
@@ -17,22 +18,27 @@ import com.maxrave.domain.data.model.streams.YouTubeWatchEndpoint.WatchEndpointM
  */
 object MusicVideoType {
     /**
-     * True only when YouTube named a type and it is not the audio one — the same call Metrolist's
-     * `isVideoSong` makes, kept identical because the constants here share its lineage.
+     * True only when YouTube gave the track a video type. Private uploads are audio tracks.
      *
      * Note this resolves an unknown to false, so it answers "known to be a video", not "not known to
      * be audio". ytmusicapi resolves the same unknown the other way (`.get(video_type or "",
      * "video")`); callers that care which way an unknown falls must branch on [isKnown] first
      * rather than assuming this one.
      *
-     * Every predicate here runs its argument through [normalize] first, because these are handed
-     * `song.videoType` straight from the database — where older builds stored invented labels like
-     * `"Song"`, `"video"` and even a view count. Comparing those raw would call all of them videos.
+     * Older database rows can carry display labels such as `"Song"` and `"video"`. Only the types
+     * recognized by [normalize] can identify a video.
      */
-    fun isVideoSong(musicVideoType: String?): Boolean = normalize(musicVideoType)?.let { it != MUSIC_VIDEO_TYPE_ATV } == true
+    fun isVideoSong(musicVideoType: String?): Boolean = isKnown(musicVideoType) && !isAudio(musicVideoType)
 
-    /** True only when YouTube explicitly said this is the audio version. */
-    fun isAudio(musicVideoType: String?): Boolean = normalize(musicVideoType) == MUSIC_VIDEO_TYPE_ATV
+    fun isAudio(musicVideoType: String?): Boolean = musicVideoType == MUSIC_VIDEO_TYPE_ATV || isUploadedTrack(musicVideoType)
+
+    /** Older song rows may carry the upload album ID alone. */
+    fun isUploadedTrack(
+        musicVideoType: String?,
+        albumId: String? = null,
+    ): Boolean =
+        musicVideoType == MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK ||
+            albumId?.startsWith("FEmusic_library_privately_owned_release") == true
 
     /** Whether YouTube reported a type at all. */
     fun isKnown(musicVideoType: String?): Boolean = normalize(musicVideoType) != null

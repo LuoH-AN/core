@@ -2,8 +2,11 @@ package com.maxrave.kotlinytmusicscraper.extractor
 
 import com.maxrave.kotlinytmusicscraper.models.SongItem
 import com.maxrave.kotlinytmusicscraper.models.response.DownloadProgress
+import com.maxrave.kotlinytmusicscraper.webAudioCipherEngine
 
 actual class Extractor {
+    internal actual val playbackCipherEngine get() = webAudioCipherEngine
+
     actual fun init() {
     }
 

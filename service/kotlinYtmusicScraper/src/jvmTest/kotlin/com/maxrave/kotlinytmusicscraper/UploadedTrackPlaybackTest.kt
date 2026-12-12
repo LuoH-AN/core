@@ -1,0 +1,100 @@
+package com.maxrave.kotlinytmusicscraper
+
+import com.maxrave.domain.utils.MusicVideoType
+import com.maxrave.kotlinytmusicscraper.cipher.FaradayCipherEngine
+import com.maxrave.kotlinytmusicscraper.cipher.decipherWebAudioFormats
+import com.maxrave.kotlinytmusicscraper.models.response.PlayerResponse.StreamingData.Format
+import com.maxrave.kotlinytmusicscraper.utils.youtubeMusicAuthorization
+import io.ktor.http.Url
+import io.ktor.http.encodeURLParameter
+import kotlinx.coroutines.runBlocking
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class UploadedTrackPlaybackTest {
+    @Test
+    fun uploadMetadataIdentifiesAudioEvenInOlderSongRows() {
+        val type = "MUSIC_VIDEO_TYPE_PRIVATELY_OWNED_TRACK"
+        assertTrue(MusicVideoType.isUploadedTrack(type))
+        assertTrue(MusicVideoType.isAudio(type))
+        assertFalse(MusicVideoType.isVideoSong(type))
+        assertTrue(MusicVideoType.isUploadedTrack("Song", "FEmusic_library_privately_owned_release_detail123"))
+        assertFalse(MusicVideoType.isUploadedTrack("MUSIC_VIDEO_TYPE_ATV", "MPREb_123"))
+        assertTrue(MusicVideoType.isVideoSong("MUSIC_VIDEO_TYPE_OMV"))
+    }
+
+    @Test
+    fun authorizationUsesTheAvailableSessionCookieAndUnixSeconds() {
+        val epochSecond = 1797043200L
+        assertEquals(
+            "SAPISIDHASH 1797043200_e06def378c2b9d9f07b54cfd6001ceeb1e1cc3b7",
+            youtubeMusicAuthorization("PREF=1; SAPISID=key=with=padding", epochSecond),
+        )
+        assertEquals(
+            "SAPISIDHASH 1797043200_7cc01811c9c3d17f5b157ff8fa889465b7790392",
+            youtubeMusicAuthorization("PREF=1;__Secure-3PAPISID=fallback-session", epochSecond),
+        )
+        assertNull(youtubeMusicAuthorization("PREF=1; SAPISID=", epochSecond))
+    }
+
+    @Test
+    fun acceptsDirectAacWithoutFetchingACipher() =
+        runBlocking {
+            val url = "https://r.googlevideo.com/videoplayback?clen=512"
+            val formats = listOf(audio(url)).decipherWebAudioFormats { _, _ -> error("No cipher is needed") }
+            assertEquals(url, formats.single().url)
+            assertEquals(512L, formats.single().contentLength)
+        }
+
+    @Test
+    fun deciphersUploadAudioAndDropsUnsolvedFormats() =
+        runBlocking {
+            val baseUrl = "https://r.googlevideo.com/videoplayback?clen=512&n=challenge"
+            val encodedUrl = baseUrl.encodeURLParameter()
+            val formats =
+                listOf(
+                    audio(signatureCipher = "url=$encodedUrl&sp=sig&s=encoded"),
+                    audio(signatureCipher = "url=$encodedUrl&sp=sig&s=unsolved"),
+                    audio(signatureCipher = "url=$encodedUrl&sp=sig"),
+                    audio(url = baseUrl).copy(mimeType = "video/mp4"),
+                ).decipherWebAudioFormats { signatures, nParameters ->
+                    assertEquals(listOf("encoded", "unsolved"), signatures)
+                    assertEquals(setOf("challenge"), nParameters.toSet())
+                    FaradayCipherEngine.DecodeResult(mapOf("encoded" to "decoded"), mapOf("challenge" to "decoded-n"))
+                }
+
+            val format = formats.single()
+            val url = Url(checkNotNull(format.url))
+            assertEquals("decoded", url.parameters["sig"])
+            assertEquals("decoded-n", url.parameters["n"])
+            assertEquals(512L, format.contentLength)
+            assertNull(format.signatureCipher)
+        }
+
+    private fun audio(
+        url: String? = null,
+        signatureCipher: String? = null,
+    ) = Format(
+        itag = 140,
+        url = url,
+        mimeType = "audio/mp4",
+        bitrate = 128_000,
+        width = null,
+        height = null,
+        contentLength = null,
+        quality = "tiny",
+        fps = null,
+        qualityLabel = null,
+        averageBitrate = null,
+        audioQuality = null,
+        approxDurationMs = null,
+        audioSampleRate = null,
+        audioChannels = null,
+        loudnessDb = null,
+        lastModified = null,
+        signatureCipher = signatureCipher,
+    )
+}

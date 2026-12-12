@@ -14,12 +14,25 @@ internal expect fun currentEpochSecond(): Long
 
 fun parseCookieString(cookie: String): Map<String, String> =
     cookie
-        .split("; ")
-        .filter { it.isNotEmpty() }
-        .associate {
-            val (key, value) = it.split("=")
-            key to value
-        }
+        .splitToSequence(';')
+        .map { it.trim().split('=', limit = 2) }
+        .filter { it.size == 2 && it[0].isNotEmpty() }
+        .associate { (name, value) -> name to value }
+
+internal const val YOUTUBE_MUSIC_ORIGIN = "https://music.youtube.com"
+
+internal fun youtubeMusicAuthorization(
+    cookie: String,
+    epochSecond: Long = currentEpochSecond(),
+): String? {
+    val cookies = parseCookieString(cookie)
+    val sapisid =
+        cookies["SAPISID"]?.takeIf(String::isNotBlank)
+            ?: cookies["__Secure-3PAPISID"]?.takeIf(String::isNotBlank)
+            ?: return null
+    val hash = sha1("$epochSecond $sapisid $YOUTUBE_MUSIC_ORIGIN")
+    return "SAPISIDHASH ${epochSecond}_$hash"
+}
 
 fun String.parseTime(): Int? {
     try {

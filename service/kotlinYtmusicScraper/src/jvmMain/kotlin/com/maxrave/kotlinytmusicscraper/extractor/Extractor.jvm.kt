@@ -20,6 +20,8 @@ actual class Extractor {
     private var braveNewPipeDownloader = BraveNewPipeDownloaderImpl(proxy = null)
     private val faradayDecoder = FaradayJsDecoder()
 
+    internal actual val playbackCipherEngine get() = faradayDecoder.engine
+
     actual fun init() {
         NewPipe.init(newPipeDownloader)
         BraveNewPipe.init(braveNewPipeDownloader)
