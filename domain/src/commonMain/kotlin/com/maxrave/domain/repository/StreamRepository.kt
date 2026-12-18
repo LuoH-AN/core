@@ -52,6 +52,8 @@ interface StreamRepository {
 
     fun is403Url(url: String): Flow<Boolean>
 
+    fun getStreamHeaders(url: String): Map<String, String> = emptyMap()
+
     suspend fun invalidateFormat(videoId: String)
 
     /**

@@ -30,6 +30,8 @@ import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.domain.utils.isLive
 import com.maxrave.logger.Logger
 import com.maxrave.media3.extension.isFullyCached
+import com.maxrave.media3.network.buildMediaOkHttpClient
+import com.maxrave.media3.network.toMediaProxy
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Runnable
@@ -65,9 +67,11 @@ internal class DownloadUtils(
                 .setCache(playerCache)
                 .setUpstreamDataSourceFactory(
                     OkHttpDataSource.Factory(
-                        OkHttpClient
-                            .Builder()
-                            .build(),
+                        buildMediaOkHttpClient(
+                            proxy = dataStoreManager.toMediaProxy(),
+                            streamRepository = streamRepository,
+                            logHeaders = false,
+                        ),
                     ),
                 ),
         ) { dataSpec ->

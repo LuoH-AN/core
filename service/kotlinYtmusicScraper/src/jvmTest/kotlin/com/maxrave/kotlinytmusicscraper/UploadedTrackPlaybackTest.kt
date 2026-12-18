@@ -1,13 +1,17 @@
 package com.maxrave.kotlinytmusicscraper
 
 import com.maxrave.domain.utils.MusicVideoType
+import com.maxrave.domain.utils.YouTubeStreamUrl
 import com.maxrave.kotlinytmusicscraper.cipher.FaradayCipherEngine
 import com.maxrave.kotlinytmusicscraper.cipher.decipherWebAudioFormats
+import com.maxrave.kotlinytmusicscraper.models.response.GetSearchSuggestionsResponse
 import com.maxrave.kotlinytmusicscraper.models.response.PlayerResponse.StreamingData.Format
 import com.maxrave.kotlinytmusicscraper.utils.youtubeMusicAuthorization
+import io.ktor.http.HttpHeaders
 import io.ktor.http.Url
 import io.ktor.http.encodeURLParameter
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -73,6 +77,49 @@ class UploadedTrackPlaybackTest {
             assertEquals(512L, format.contentLength)
             assertNull(format.signatureCipher)
         }
+
+    @Test
+    fun uploadStreamUrlTrustCheckMatchesOnlyHttpsYoutubeVideoPlayback() {
+        val uploadUrl = "https://rr3---sn-ntq7yn7z.c.youtube.com/videoplayback?expire=1&itag=140"
+        val googlevideoUrl = "https://rr3---sn-ntq7yn7z.googlevideo.com/videoplayback?expire=1&itag=251"
+        assertTrue(YouTubeStreamUrl.requiresYouTubeCookie(uploadUrl))
+        assertTrue(YouTubeStreamUrl.isTrustedPlaybackEndpoint(uploadUrl))
+
+        assertFalse(YouTubeStreamUrl.requiresYouTubeCookie(googlevideoUrl))
+        assertTrue(YouTubeStreamUrl.isTrustedPlaybackEndpoint(googlevideoUrl))
+
+        assertFalse(YouTubeStreamUrl.requiresYouTubeCookie("http://rr3---sn-ntq7yn7z.c.youtube.com/videoplayback?itag=140"))
+        assertFalse(YouTubeStreamUrl.requiresYouTubeCookie("https://rr3---sn-ntq7yn7z.c.youtube.com:8443/videoplayback?itag=140"))
+        assertFalse(YouTubeStreamUrl.requiresYouTubeCookie("https://user@rr3---sn-ntq7yn7z.c.youtube.com/videoplayback?itag=140"))
+        assertFalse(YouTubeStreamUrl.requiresYouTubeCookie("https://rr3---sn-ntq7yn7z.c.youtube.com/otherpath?itag=140"))
+        assertFalse(YouTubeStreamUrl.requiresYouTubeCookie("https://evil-youtube.com/videoplayback?itag=140"))
+        assertFalse(YouTubeStreamUrl.isTrustedPlaybackEndpoint("https://evil-googlevideo.com/videoplayback?itag=140"))
+    }
+
+    @Test
+    fun mediaRequestHeadersAttachCookieOnlyForUploadYoutubeUrls() {
+        val ytmusic = Ytmusic()
+        ytmusic.cookie = "PREF=1; SAPISID=test_cookie_value"
+
+        val uploadHeaders = ytmusic.mediaRequestHeaders("https://rr3---sn-ntq7yn7z.c.youtube.com/videoplayback?itag=140")
+        assertEquals("PREF=1; SAPISID=test_cookie_value", uploadHeaders[HttpHeaders.Cookie])
+        assertEquals("https://music.youtube.com", uploadHeaders[HttpHeaders.Origin])
+        assertEquals("https://music.youtube.com/", uploadHeaders[HttpHeaders.Referrer])
+        assertEquals("*/*", uploadHeaders[HttpHeaders.Accept])
+        assertTrue(!uploadHeaders[HttpHeaders.UserAgent].isNullOrBlank())
+
+        assertTrue(ytmusic.mediaRequestHeaders("https://rr1---sn-abc.googlevideo.com/videoplayback?itag=251").isEmpty())
+        assertTrue(ytmusic.mediaRequestHeaders("https://music.youtube.com/watch?v=123").isEmpty())
+        assertTrue(ytmusic.mediaRequestHeaders("https://example.com/videoplayback").isEmpty())
+    }
+
+    @Test
+    fun searchSuggestionsDecodeWhenSectionRendererIsMissing() {
+        val json = Json { ignoreUnknownKeys = true }
+        val parsed = json.decodeFromString<GetSearchSuggestionsResponse>("""{"contents":[{}]}""")
+        assertEquals(1, parsed.contents?.size)
+        assertNull(parsed.contents?.first()?.searchSuggestionsSectionRenderer)
+    }
 
     private fun audio(
         url: String? = null,

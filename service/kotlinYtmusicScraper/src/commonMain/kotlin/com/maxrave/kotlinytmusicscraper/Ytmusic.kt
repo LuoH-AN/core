@@ -1,6 +1,7 @@
 package com.maxrave.kotlinytmusicscraper
 
 import com.maxrave.domain.extension.now
+import com.maxrave.domain.utils.YouTubeStreamUrl
 import com.maxrave.kotlinytmusicscraper.cipher.FaradayCipherEngine
 import com.maxrave.kotlinytmusicscraper.cipher.decipherWebAudioFormats
 import com.maxrave.kotlinytmusicscraper.extractor.Extractor
@@ -112,6 +113,7 @@ class Ytmusic {
         }
     private var httpClient = createClient()
     private var downloadClient: HttpClient? = null
+    private var mediaProbeClient: HttpClient? = null
 
     private fun getDownloadClient(): HttpClient =
         downloadClient ?: HttpClient(getEngine()) {
@@ -120,9 +122,25 @@ class Ytmusic {
                 checkHttpMethod = false
                 allowHttpsDowngrade = true
             }
+            if (proxy != null) {
+                engine {
+                    proxy = this@Ytmusic.proxy
+                }
+            }
             // Disable logging for download - significantly improves performance
             // Note: Don't install Logging plugin for download client
         }.also { downloadClient = it }
+
+    private fun getMediaProbeClient(): HttpClient =
+        mediaProbeClient ?: HttpClient(getEngine()) {
+            expectSuccess = false
+            followRedirects = false
+            if (proxy != null) {
+                engine {
+                    proxy = this@Ytmusic.proxy
+                }
+            }
+        }.also { mediaProbeClient = it }
 
     var cookiePath: Path? = null
 
@@ -160,6 +178,10 @@ class Ytmusic {
             field = value
             httpClient.close()
             httpClient = createClient()
+            downloadClient?.close()
+            downloadClient = null
+            mediaProbeClient?.close()
+            mediaProbeClient = null
         }
 
     private val extractor = Extractor()
@@ -510,6 +532,26 @@ class Ytmusic {
         )
     }
 
+    internal fun hasAuthenticatedSession(): Boolean = cookie?.let { youtubeMusicAuthorization(it) } != null
+
+    /**
+     * Request headers required to fetch direct YouTube-hosted playback media (such as private
+     * YouTube Music uploads on `https://rr*---sn-*.c.youtube.com/videoplayback`).
+     *
+     * Returns an empty map for any URL that is not a trusted HTTPS `*.youtube.com/videoplayback`
+     * endpoint so session cookies are never sent to unrelated hosts.
+     */
+    fun mediaRequestHeaders(url: String): Map<String, String> {
+        if (!YouTubeStreamUrl.requiresYouTubeCookie(url)) return emptyMap()
+        return buildMap {
+            put(HttpHeaders.UserAgent, WEB_REMIX.userAgent)
+            put(HttpHeaders.Accept, "*/*")
+            put(HttpHeaders.Origin, YOUTUBE_MUSIC_ORIGIN)
+            put(HttpHeaders.Referrer, WEB_REMIX.referer ?: "$YOUTUBE_MUSIC_ORIGIN/")
+            cookie?.takeIf(String::isNotBlank)?.let { put(HttpHeaders.Cookie, it) }
+        }
+    }
+
     internal suspend fun uploadedTrackPlayer(
         videoId: String,
         playlistId: String?,
@@ -519,27 +561,82 @@ class Ytmusic {
         check(session.first?.let { youtubeMusicAuthorization(it) } != null) { "Sign in to YouTube Music to play this upload" }
 
         val cipherEngine = extractor.playbackCipherEngine
-        val playerInfo = cipherEngine.playerInfo()
-        check(session == Triple(cookie, authUser, pageId)) { "YouTube account changed while resolving the upload" }
-        val response = player(WEB_REMIX, videoId, playlistId, cpn, playerInfo?.signatureTimestamp).body<PlayerResponse>()
-        check(response.playabilityStatus.status == "OK") {
-            response.playabilityStatus.reason ?: "YouTube Music could not play this upload (${response.playabilityStatus.status})"
-        }
-
-        val streamingData = checkNotNull(response.streamingData) { "YouTube Music returned no stream for this upload" }
-        val audioFormats =
-            (streamingData.adaptiveFormats + streamingData.formats.orEmpty()).decipherWebAudioFormats { signatures, nParameters ->
-                if (playerInfo != null) {
-                    cipherEngine.decode(playerInfo.playerId, signatures, nParameters)
-                } else {
-                    FaradayCipherEngine.DecodeResult(emptyMap(), emptyMap())
-                }
+        var lastResponse: PlayerResponse? = null
+        repeat(2) { attempt ->
+            val playerInfo = cipherEngine.playerInfo()
+            check(session == Triple(cookie, authUser, pageId)) { "YouTube account changed while resolving the upload" }
+            val response = player(WEB_REMIX, videoId, playlistId, cpn, playerInfo?.signatureTimestamp).body<PlayerResponse>()
+            check(response.playabilityStatus.status == "OK") {
+                response.playabilityStatus.reason ?: "YouTube Music could not play this upload (${response.playabilityStatus.status})"
             }
-        check(audioFormats.isNotEmpty()) { "YouTube Music returned no playable audio for this upload" }
-        check(session == Triple(cookie, authUser, pageId)) { "YouTube account changed while resolving the upload" }
-        return response.copy(
-            streamingData = streamingData.copy(hlsManifestUrl = null, formats = emptyList(), adaptiveFormats = audioFormats),
-        )
+
+            val streamingData = checkNotNull(response.streamingData) { "YouTube Music returned no stream for this upload" }
+            val audioFormats =
+                (streamingData.adaptiveFormats + streamingData.formats.orEmpty()).decipherWebAudioFormats { signatures, nParameters ->
+                    if (playerInfo != null) {
+                        cipherEngine.decode(playerInfo.playerId, signatures, nParameters)
+                    } else {
+                        FaradayCipherEngine.DecodeResult(emptyMap(), emptyMap())
+                    }
+                }
+            check(audioFormats.isNotEmpty()) { "YouTube Music returned no playable audio for this upload" }
+            check(session == Triple(cookie, authUser, pageId)) { "YouTube account changed while resolving the upload" }
+            val resolved =
+                response.copy(
+                    streamingData = streamingData.copy(hlsManifestUrl = null, formats = emptyList(), adaptiveFormats = audioFormats),
+                )
+            lastResponse = resolved
+            val sampleUrl = audioFormats.firstNotNullOfOrNull { it.url }
+            if (sampleUrl == null || !is403Url(sampleUrl)) {
+                return resolved
+            }
+            if (attempt == 0) {
+                Logger.w(TAG, "Upload stream HEAD check returned 403 for $videoId; refreshing cipher table")
+                cipherEngine.invalidate()
+            }
+        }
+        return checkNotNull(lastResponse) { "YouTube Music returned no playable audio for this upload" }
+    }
+
+    internal suspend fun authenticatedWebAudioPlayer(
+        videoId: String,
+        playlistId: String?,
+        cpn: String,
+    ): PlayerResponse? {
+        val session = Triple(cookie, authUser, pageId)
+        if (session.first?.let { youtubeMusicAuthorization(it) } == null) return null
+
+        val cipherEngine = extractor.playbackCipherEngine
+        repeat(2) { attempt ->
+            val playerInfo = cipherEngine.playerInfo() ?: return null
+            if (session != Triple(cookie, authUser, pageId)) return null
+            val response =
+                runCatching {
+                    player(WEB_REMIX, videoId, playlistId, cpn, playerInfo.signatureTimestamp).body<PlayerResponse>()
+                }.getOrNull() ?: return null
+            if (response.playabilityStatus.status != "OK") return null
+
+            val streamingData = response.streamingData ?: return null
+            val audioFormats =
+                runCatching {
+                    (streamingData.adaptiveFormats + streamingData.formats.orEmpty()).decipherWebAudioFormats { signatures, nParameters ->
+                        cipherEngine.decode(playerInfo.playerId, signatures, nParameters)
+                    }
+                }.getOrElse { emptyList() }
+            if (audioFormats.isEmpty() || session != Triple(cookie, authUser, pageId)) return null
+
+            val sampleUrl = audioFormats.firstNotNullOfOrNull { it.url } ?: return null
+            if (!is403Url(sampleUrl)) {
+                return response.copy(
+                    streamingData = streamingData.copy(hlsManifestUrl = null, formats = emptyList(), adaptiveFormats = audioFormats),
+                )
+            }
+            if (attempt == 0) {
+                Logger.w(TAG, "Authenticated WEB_REMIX audio HEAD check returned 403 for $videoId; refreshing cipher table")
+                cipherEngine.invalidate()
+            }
+        }
+        return null
     }
 
     suspend fun pipedStreams(
@@ -1107,6 +1204,20 @@ class Ytmusic {
             )
         }
 
+    private fun HttpRequestBuilder.applyMediaHeaders(
+        url: String,
+        fallbackUserAgent: String? = null,
+    ) {
+        val mediaHeaders = mediaRequestHeaders(url)
+        if (mediaHeaders.isNotEmpty()) {
+            mediaHeaders.forEach { (name, value) ->
+                header(name, value)
+            }
+        } else if (fallbackUserAgent != null) {
+            header(HttpHeaders.UserAgent, fallbackUserAgent)
+        }
+    }
+
     fun download(
         url: String,
         pathString: String,
@@ -1126,7 +1237,7 @@ class Ytmusic {
                     try {
                         val rangeResponse =
                             head(url) {
-                                header("User-Agent", DOWNLOAD_USER_AGENT)
+                                applyMediaHeaders(url, DOWNLOAD_USER_AGENT)
                                 header("Range", "bytes=0-0")
                             }
                         rangeResponse.headers["Content-Range"] != null ||
@@ -1139,7 +1250,7 @@ class Ytmusic {
                 val fileSize =
                     try {
                         head(url) {
-                            header("User-Agent", DOWNLOAD_USER_AGENT)
+                            applyMediaHeaders(url, DOWNLOAD_USER_AGENT)
                         }.headers[HttpHeaders.ContentLength]?.toLong() ?: 0L
                     } catch (e: Exception) {
                         0L
@@ -1222,8 +1333,10 @@ class Ytmusic {
 
                                     prepareRequest {
                                         url(url)
-                                        header("User-Agent", DOWNLOAD_USER_AGENT)
-                                        header("Accept", "*/*")
+                                        applyMediaHeaders(url, DOWNLOAD_USER_AGENT)
+                                        if (!headers.contains(HttpHeaders.Accept)) {
+                                            header(HttpHeaders.Accept, "*/*")
+                                        }
                                         header("Range", "bytes=$startByte-$endByte")
                                     }.execute { res ->
                                         if (res.status.value != 206) {
@@ -1336,7 +1449,7 @@ class Ytmusic {
             try {
                 val length =
                     head(url) {
-                        header("User-Agent", DOWNLOAD_USER_AGENT)
+                        applyMediaHeaders(url, DOWNLOAD_USER_AGENT)
                     }.headers[HttpHeaders.ContentLength]?.toLong() ?: 0
 
                 coroutineScope {
@@ -1345,8 +1458,10 @@ class Ytmusic {
                             runCatching {
                                 prepareRequest {
                                     url(url)
-                                    header("User-Agent", DOWNLOAD_USER_AGENT)
-                                    header("Accept", "*/*")
+                                    applyMediaHeaders(url, DOWNLOAD_USER_AGENT)
+                                    if (!headers.contains(HttpHeaders.Accept)) {
+                                        header(HttpHeaders.Accept, "*/*")
+                                    }
                                 }.execute { res ->
                                     val channel = res.bodyAsChannel()
                                     fileSystem.sink(path).buffer().use { sink ->
@@ -1412,9 +1527,29 @@ class Ytmusic {
 
     suspend fun is403Url(url: String): Boolean {
         return try {
-            return httpClient.head(url).status.value in 400..499
+            val client = getMediaProbeClient()
+            val startedWithYouTubeAuth = YouTubeStreamUrl.requiresYouTubeCookie(url)
+            var currentUrl = url
+            repeat(6) {
+                val response =
+                    client.head(currentUrl) {
+                        applyMediaHeaders(currentUrl)
+                    }
+                val code = response.status.value
+                if (code in 300..399) {
+                    val location = response.headers[HttpHeaders.Location] ?: return true
+                    if (startedWithYouTubeAuth && !YouTubeStreamUrl.isTrustedPlaybackEndpoint(location)) {
+                        Logger.w("Auth", "Blocked untrusted redirect while probing upload stream")
+                        return true
+                    }
+                    currentUrl = location
+                    return@repeat
+                }
+                return code in 400..499
+            }
+            true
         } catch (e: Exception) {
-            e.printStackTrace()
+            Logger.d(TAG, "HEAD check failed: ${e.message}")
             true
         }
     }

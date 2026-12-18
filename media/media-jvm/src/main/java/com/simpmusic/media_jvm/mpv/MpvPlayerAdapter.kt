@@ -1748,12 +1748,23 @@ class MpvPlayerAdapter(
     private fun createMediaPlayerInternal(source: PlayableSource): MpvPlayer? {
         // VLC used --network-caching=10000 globally and :network-caching=15000 for video.
         val cacheSeconds = if (source.isVideo) 15 else 10
+        val headers = streamRepository.getStreamHeaders(source.url)
         return if (source.isVideo) {
             Logger.d(TAG, "Creating video player with software render surface")
-            MpvPlayer.create(audioOnly = false, networkCacheSeconds = cacheSeconds, liveStream = source.isLive)
+            MpvPlayer.create(
+                audioOnly = false,
+                networkCacheSeconds = cacheSeconds,
+                liveStream = source.isLive,
+                httpHeaders = headers,
+            )
         } else {
             Logger.d(TAG, "Creating audio-only player")
-            MpvPlayer.create(audioOnly = true, networkCacheSeconds = cacheSeconds, liveStream = source.isLive)
+            MpvPlayer.create(
+                audioOnly = true,
+                networkCacheSeconds = cacheSeconds,
+                liveStream = source.isLive,
+                httpHeaders = headers,
+            )
         }
     }
 

@@ -192,6 +192,7 @@ class MpvPlayer private constructor(
             audioOnly: Boolean = true,
             networkCacheSeconds: Int = 10,
             liveStream: Boolean = false,
+            httpHeaders: Map<String, String> = emptyMap(),
         ): MpvPlayer? {
             val lib = MpvLibrary.INSTANCE ?: return null
             val ctx = lib.mpv_create()
@@ -309,6 +310,20 @@ class MpvPlayer private constructor(
                     "reconnect=1,reconnect_streamed=1,reconnect_delay_max=30"
                 },
             )
+
+            if (httpHeaders.isNotEmpty()) {
+                httpHeaders.forEach { (name, value) ->
+                    val rc =
+                        when {
+                            name.equals("User-Agent", ignoreCase = true) -> lib.mpv_set_option_string(ctx, "user-agent", value)
+                            name.equals("Referer", ignoreCase = true) -> lib.mpv_set_option_string(ctx, "referrer", value)
+                            else -> lib.mpv_set_option_string(ctx, "http-header-fields-append", "$name: $value")
+                        }
+                    if (rc < 0) {
+                        Logger.w(TAG, "Failed to apply HTTP header '$name' to mpv: ${lib.mpv_error_string(rc)}")
+                    }
+                }
+            }
 
             // ALWAYS pin the video output explicitly, on every branch.
             //

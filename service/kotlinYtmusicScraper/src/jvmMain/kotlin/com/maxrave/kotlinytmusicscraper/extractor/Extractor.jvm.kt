@@ -14,11 +14,14 @@ import org.schabi.newpipe.extractor.stream.StreamInfo as BraveStreamInfo
 private const val TAG = "Extractor"
 private const val LOCAL_TIER = "local"
 private const val REMOTE_TIER = "pipepipe.dev"
+private const val ANONYMOUS_CLIENT = "visionos"
+private const val AUTHENTICATED_CLIENT = "tv_samsung"
 
 actual class Extractor {
     private var newPipeDownloader = NewPipeDownloaderImpl(proxy = null)
     private var braveNewPipeDownloader = BraveNewPipeDownloaderImpl(proxy = null)
     private val faradayDecoder = FaradayJsDecoder()
+    private val pipePipeLock = Any()
 
     internal actual val playbackCipherEngine get() = faradayDecoder.engine
 
@@ -29,45 +32,51 @@ actual class Extractor {
     }
 
     actual fun logIn(cookie: String?) {
-        ServiceList.YouTube.tokens = cookie ?: ""
+        synchronized(pipePipeLock) {
+            ServiceList.YouTube.tokens = cookie ?: ""
+            // The visionos player request is anonymous; tv_samsung sends the saved login session.
+            NewPipe.setYoutubePlayerClient(if (cookie.isNullOrEmpty()) ANONYMOUS_CLIENT else AUTHENTICATED_CLIENT)
+        }
     }
 
     actual fun newPipePlayer(videoId: String): List<Pair<Int, String>> {
-        // Three attempts, kept separate on purpose. PipePipe's own local-then-server fallback lives
-        // inside a single StreamInfo call and only fires when the local decoder THROWS — but the
-        // failure that actually happens is a stale player table, where the signature is well-formed
-        // and merely rejected by the CDN. Nothing throws, so the server tier is never asked, and a
-        // 403 used to skip straight to BravePipe. Driving the two as separate attempts is what
-        // stops that jump.
+        synchronized(pipePipeLock) {
+            val clients =
+                if (ServiceList.YouTube.tokens.isNotEmpty()) {
+                    listOf(AUTHENTICATED_CLIENT, ANONYMOUS_CLIENT)
+                } else {
+                    listOf(ANONYMOUS_CLIENT)
+                }
+            for (client in clients) {
+                NewPipe.setYoutubePlayerClient(client)
+                YoutubeApiDecoder.setLocalDecoder(faradayDecoder)
+                pipePipeStreams(videoId, LOCAL_TIER, client)?.let { return it }
 
-        // Tier 1 — ciphers solved locally.
-        // Re-registered every time: PipePipe drops the local decoder for good the first time it
-        // throws, and the getter is package-private so its state cannot be read from here. Setting
-        // it again turns "disabled forever" into "skipped for one track".
-        YoutubeApiDecoder.setLocalDecoder(faradayDecoder)
-        pipePipeStreams(videoId, LOCAL_TIER)?.let { return it }
-
-        // Tier 2 — same extractor with no local decoder at all, so every challenge is solved at
-        // api.pipepipe.dev. This is the tier a 403 from tier 1 must reach.
-        //
-        // Clearing it is what `setLocalDecoder(null)` does: both call sites read the field and
-        // null-check it before use — `decodeBatch` and `getPlayerMetadata` each branch straight to
-        // the API path when it is absent (verified in the bytecode of the pinned f8982ca9e7 jar).
-        // PipePipe's own `disableLocalDecoder` does exactly this but is private, which is why it
-        // cannot simply be called from here.
-        YoutubeApiDecoder.setLocalDecoder(null)
-        pipePipeStreams(videoId, REMOTE_TIER)?.let { return it }
+                YoutubeApiDecoder.setLocalDecoder(null)
+                pipePipeStreams(videoId, REMOTE_TIER, client)?.let { return it }
+            }
+        }
 
         // Tier 3 — a different extractor entirely.
         return braveStreams(videoId)
     }
 
     actual fun liveHlsUrl(videoId: String): String? {
-        // The same three tiers as newPipePlayer, in the same order and for the same reasons.
-        YoutubeApiDecoder.setLocalDecoder(faradayDecoder)
-        pipePipeLiveHlsUrl(videoId, LOCAL_TIER)?.let { return it }
-        YoutubeApiDecoder.setLocalDecoder(null)
-        pipePipeLiveHlsUrl(videoId, REMOTE_TIER)?.let { return it }
+        synchronized(pipePipeLock) {
+            val clients =
+                if (ServiceList.YouTube.tokens.isNotEmpty()) {
+                    listOf(ANONYMOUS_CLIENT, AUTHENTICATED_CLIENT)
+                } else {
+                    listOf(ANONYMOUS_CLIENT)
+                }
+            for (client in clients) {
+                NewPipe.setYoutubePlayerClient(client)
+                YoutubeApiDecoder.setLocalDecoder(faradayDecoder)
+                pipePipeLiveHlsUrl(videoId, LOCAL_TIER)?.let { return it }
+                YoutubeApiDecoder.setLocalDecoder(null)
+                pipePipeLiveHlsUrl(videoId, REMOTE_TIER)?.let { return it }
+            }
+        }
         return braveLiveHlsUrl(videoId)
     }
 
@@ -105,6 +114,7 @@ actual class Extractor {
     private fun pipePipeStreams(
         videoId: String,
         tier: String,
+        client: String,
     ): List<Pair<Int, String>>? {
         try {
             val streamInfo =
@@ -118,12 +128,14 @@ actual class Extractor {
             val manifest = streamInfo.dashMpdUrl.takeIf { !it.isNullOrEmpty() } ?: streamInfo.hlsUrl
             if (!manifest.isNullOrEmpty()) temp.add(96 to manifest)
             val pipeResult = temp.toList()
-            if (!pipeResult.hasRequiredItags()) {
-                Logger.d(TAG, "PipePipe[$tier] missing required itags for $videoId (got=${pipeResult.map { it.first }})")
+            val hasUsableStreams =
+                pipeResult.hasRequiredItags() || (client == AUTHENTICATED_CLIENT && pipeResult.hasAudioItag())
+            if (!hasUsableStreams) {
+                Logger.d(TAG, "PipePipe[$client/$tier] missing required itags for $videoId (got=${pipeResult.map { it.first }})")
                 return null
             }
             if (!pipeResult.headCheckRandomStream()) {
-                Logger.d(TAG, "PipePipe[$tier] stream URL HEAD check failed (non 2xx) for $videoId")
+                Logger.d(TAG, "PipePipe[$client/$tier] stream URL HEAD check failed (non 2xx) for $videoId")
                 // A rejected URL is the one symptom of a stale player table: the signature is
                 // well-formed and still wrong, so nothing threw on the way here. Only the on-device
                 // table can go stale, so only that tier is worth invalidating.
@@ -131,11 +143,11 @@ actual class Extractor {
                 return null
             }
             val label = if (tier == LOCAL_TIER) faradayDecoder.lastOutcomeLabel else REMOTE_TIER
-            ExtractSource.record(videoId, "PipePipe · $label")
-            Logger.d(TAG, "extract source=PipePipe[$tier] itags=${pipeResult.map { it.first }} for $videoId")
+            ExtractSource.record(videoId, "PipePipe · $client · $label")
+            Logger.d(TAG, "extract source=PipePipe[$client/$tier] itags=${pipeResult.map { it.first }} for $videoId")
             return pipeResult
         } catch (e: Throwable) {
-            Logger.w(TAG, "PipePipe[$tier] extractor failed for $videoId: ${e.message}")
+            Logger.w(TAG, "PipePipe[$client/$tier] extractor failed for $videoId: ${e.message}")
             return null
         }
     }

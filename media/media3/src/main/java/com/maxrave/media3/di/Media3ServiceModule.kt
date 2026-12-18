@@ -67,6 +67,8 @@ import com.maxrave.media3.waveform.WaveformReader
 import com.maxrave.media3.cast.CastStreamResolver
 import com.maxrave.media3.exoplayer.CrossfadeExoPlayerAdapter
 import com.maxrave.media3.extension.isFullyCached
+import com.maxrave.media3.network.buildMediaOkHttpClient
+import com.maxrave.media3.network.toMediaProxy
 import com.maxrave.media3.repository.CacheRepositoryImpl
 import com.maxrave.media3.service.SimpleMediaService
 import com.maxrave.media3.service.callback.SimpleMediaSessionCallback
@@ -198,7 +200,13 @@ private val mediaServiceModule =
                 context = androidContext(),
                 dataSourceFactory =
                     provideResolvingDataSourceFactory(
-                        provideCacheDataSource(get(named(DOWNLOAD_CACHE)), get(named(PLAYER_CACHE)), androidContext(), provideProxy(get())),
+                        provideCacheDataSource(
+                            get(named(DOWNLOAD_CACHE)),
+                            get(named(PLAYER_CACHE)),
+                            androidContext(),
+                            get(),
+                            get<DataStoreManager>().toMediaProxy(),
+                        ),
                         get(named(DOWNLOAD_CACHE)),
                         get(named(PLAYER_CACHE)),
                         get(),
@@ -430,7 +438,8 @@ private fun provideMediaSourceFactory(
                 downloadCache,
                 playerCache,
                 context,
-                provideProxy(dataStoreManager),
+                streamRepository,
+                dataStoreManager.toMediaProxy(),
             ),
             downloadCache,
             playerCache,
@@ -440,18 +449,6 @@ private fun provideMediaSourceFactory(
         ),
         provideExtractorFactory(),
     ).setLoadErrorHandlingPolicy(LiveStreamAwareLoadErrorHandlingPolicy())
-
-/** The proxy the user configured, for every HTTP source the player opens. */
-private fun provideProxy(dataStoreManager: DataStoreManager): Proxy? =
-    dataStoreManager.getJVMProxy()?.let {
-        Proxy(
-            when (it.type) {
-                DataStoreManager.ProxyType.PROXY_TYPE_HTTP -> Proxy.Type.HTTP
-                DataStoreManager.ProxyType.PROXY_TYPE_SOCKS -> Proxy.Type.SOCKS
-            },
-            java.net.InetSocketAddress(it.host, it.port),
-        )
-    }
 
 /**
  * HLS for live broadcasts. The playlist placeholder is resolved through the same getStream every
@@ -464,7 +461,9 @@ private fun provideLiveStreamMediaSourceFactory(
     dataStoreManager: DataStoreManager,
 ): HlsMediaSource.Factory =
     HlsMediaSource.Factory(
-        liveStreamDataSourceFactory(provideHttpDataSourceFactory(context, provideProxy(dataStoreManager))) { videoId ->
+        liveStreamDataSourceFactory(
+            provideHttpDataSourceFactory(context, streamRepository, dataStoreManager.toMediaProxy()),
+        ) { videoId ->
             runBlocking(Dispatchers.IO) {
                 streamRepository
                     .getStream(
@@ -533,6 +532,7 @@ private fun provideCacheDataSource(
     downloadCache: SimpleCache,
     playerCache: SimpleCache,
     context: Context,
+    streamRepository: StreamRepository,
     proxy: Proxy? = null,
 ): CacheDataSource.Factory =
     CacheDataSource
@@ -542,31 +542,25 @@ private fun provideCacheDataSource(
             CacheDataSource
                 .Factory()
                 .setCache(playerCache)
-                .setUpstreamDataSourceFactory(provideHttpDataSourceFactory(context, proxy)),
+                .setUpstreamDataSourceFactory(provideHttpDataSourceFactory(context, streamRepository, proxy)),
         ).setCacheWriteDataSinkFactory(null)
         .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
 
-/** The network underneath every player source: OkHttp behind the user's proxy, with header logging. */
+/** The network underneath every player source: OkHttp behind the user's proxy, with upload auth and header logging. */
 @UnstableApi
 private fun provideHttpDataSourceFactory(
     context: Context,
+    streamRepository: StreamRepository,
     proxy: Proxy?,
 ): DataSource.Factory =
     DefaultDataSource.Factory(
         context,
         OkHttpDataSource.Factory(
-            OkHttpClient
-                .Builder()
-                .connectTimeout(30.seconds)
-                .readTimeout(30.seconds)
-                .proxy(
-                    proxy,
-                ).addInterceptor(
-                    HttpLoggingInterceptor()
-                        .apply {
-                            level = HttpLoggingInterceptor.Level.HEADERS
-                        },
-                ).build(),
+            buildMediaOkHttpClient(
+                proxy = proxy,
+                streamRepository = streamRepository,
+                logHeaders = true,
+            ),
         ),
     )
 

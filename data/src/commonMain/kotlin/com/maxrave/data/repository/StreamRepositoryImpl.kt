@@ -18,6 +18,7 @@ import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.domain.utils.MusicVideoType
 import com.maxrave.domain.utils.Resource
+import com.maxrave.domain.utils.YouTubeStreamUrl
 import com.maxrave.kotlinytmusicscraper.YouTube
 import com.maxrave.kotlinytmusicscraper.models.MediaType
 import com.maxrave.kotlinytmusicscraper.models.response.PlayerResponse
@@ -317,8 +318,8 @@ internal class StreamRepositoryImpl(
                                 response.streamingData?.hlsManifestUrl
                             } else {
                                 format?.url?.let { url ->
-                                    if (youTube.isManifestUrl(url)) {
-                                        url.plus("&cpn=${data.first}")
+                                    if (youTube.isManifestUrl(url) || isUpload || YouTubeStreamUrl.requiresYouTubeCookie(url)) {
+                                        if (url.contains("cpn=")) url else url.plus("&cpn=${data.first}")
                                     } else {
                                         url.plus("&cpn=${data.first}&range=0-${format.contentLength ?: 10000000}")
                                     }
@@ -331,7 +332,7 @@ internal class StreamRepositoryImpl(
                                 response.streamingData?.hlsManifestUrl
                             } else {
                                 format?.url?.let { url ->
-                                    if (youTube.isManifestUrl(url)) {
+                                    if (youTube.isManifestUrl(url) || isUpload || YouTubeStreamUrl.requiresYouTubeCookie(url)) {
                                         url
                                     } else {
                                         url.plus("&range=0-${format.contentLength ?: 10000000}")
@@ -431,6 +432,8 @@ internal class StreamRepositoryImpl(
         }.flowOn(Dispatchers.IO)
 
     override fun is403Url(url: String) = flow { emit(youTube.is403Url(url)) }.flowOn(Dispatchers.IO)
+
+    override fun getStreamHeaders(url: String): Map<String, String> = youTube.mediaRequestHeaders(url)
 
     override suspend fun invalidateFormat(videoId: String) {
         withContext(Dispatchers.IO) {

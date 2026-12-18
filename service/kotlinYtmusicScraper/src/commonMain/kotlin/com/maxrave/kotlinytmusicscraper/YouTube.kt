@@ -1758,7 +1758,16 @@ class YouTube {
                 return@runCatching Triple(cpn, tempRes.asLiveStream(liveHlsUrl), MediaType.Video)
             }
 
-            val response = newPipePlayer(videoId, tempRes, preferredAudioLanguage)
+            val response =
+                newPipePlayer(videoId, tempRes, preferredAudioLanguage)
+                    ?: if (!noLogIn && ytMusic.hasAuthenticatedSession()) {
+                        ytMusic.authenticatedWebAudioPlayer(videoId, playlistId, cpn)?.also {
+                            ExtractSource.record(videoId, "YouTube Music · Web")
+                            Logger.d(TAG, "YouTube Player fell back to authenticated WEB_REMIX audio")
+                        }
+                    } else {
+                        null
+                    }
             if (response != null) {
                 decodedSigResponse = response
                 Logger.d(TAG, "YouTube Player found URL")
@@ -2519,6 +2528,8 @@ class YouTube {
     private fun Triple<Boolean, Float, Int>.isFailedDownload(): Boolean = first && second < 1f
 
     suspend fun is403Url(url: String) = ytMusic.is403Url(url)
+
+    fun mediaRequestHeaders(url: String): Map<String, String> = ytMusic.mediaRequestHeaders(url)
 
     companion object {
         const val MAX_GET_QUEUE_SIZE = 1000

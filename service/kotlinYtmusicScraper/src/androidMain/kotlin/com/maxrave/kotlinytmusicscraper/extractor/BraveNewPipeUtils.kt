@@ -18,6 +18,8 @@ internal fun List<Pair<Int, String>>.hasRequiredItags(): Boolean {
     return hasAudio && hasVideo
 }
 
+internal fun List<Pair<Int, String>>.hasAudioItag(): Boolean = this.any { it.first in ITAG.AUDIO }
+
 private val streamHealthCheckClient: OkHttpClient by lazy {
     OkHttpClient
         .Builder()
