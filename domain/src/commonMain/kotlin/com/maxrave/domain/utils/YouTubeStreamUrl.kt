@@ -52,7 +52,7 @@ object YouTubeStreamUrl {
     }
 
     /**
-     * True for YouTube-hosted playback URLs (`https://*.youtube.com/videoplayback`, port 443, no userinfo),
+     * True for YouTube-hosted playback URLs (`*.youtube.com/videoplayback` over HTTPS port 443, no userinfo),
      * such as private YouTube Music uploads on `rr*---sn-*.c.youtube.com/videoplayback`.
      */
     fun requiresYouTubeCookie(url: String): Boolean {
@@ -64,7 +64,7 @@ object YouTubeStreamUrl {
 
     /**
      * True for trusted direct YouTube / GoogleVideo media playback endpoints
-     * (`https://*.youtube.com/videoplayback` or `https://*.googlevideo.com/videoplayback`, port 443, no userinfo).
+     * (`*.youtube.com/videoplayback` or `*.googlevideo.com/videoplayback` over HTTPS port 443, no userinfo).
      */
     fun isTrustedPlaybackEndpoint(url: String): Boolean {
         val parsed = parseHttpsUrl(url) ?: return false

@@ -14,7 +14,7 @@ import kotlin.time.Duration.Companion.seconds
 
 /**
  * Network-level OkHttp interceptor that attaches YouTube Music web headers and session cookies
- * only for trusted `https://*.youtube.com/videoplayback` upload endpoints, and strips `Cookie`
+ * only for trusted HTTPS `*.youtube.com/videoplayback` upload endpoints, and strips `Cookie`
  * (and blocks untrusted redirects) on every other hop.
  *
  * Installed as a network interceptor so it runs after [HttpLoggingInterceptor] (keeping session
