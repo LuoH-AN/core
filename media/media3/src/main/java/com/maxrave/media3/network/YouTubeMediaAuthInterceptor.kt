@@ -14,7 +14,7 @@ import kotlin.time.Duration.Companion.seconds
 
 /**
  * Network-level OkHttp interceptor that attaches YouTube Music web headers and session cookies
- * only for trusted HTTPS `*.youtube.com/videoplayback` upload endpoints, and strips `Cookie`
+ * for trusted HTTPS YouTube / GoogleVideo `/videoplayback` endpoints, and strips `Cookie`
  * (and blocks untrusted redirects) on every other hop.
  *
  * Installed as a network interceptor so it runs after [HttpLoggingInterceptor] (keeping session
@@ -28,13 +28,12 @@ internal class YouTubeMediaAuthInterceptor(
         val url = request.url.toString()
         val builder = request.newBuilder()
 
-        if (YouTubeStreamUrl.requiresYouTubeCookie(url)) {
+        if (YouTubeStreamUrl.isTrustedPlaybackEndpoint(url)) {
             streamRepository.getStreamHeaders(url).forEach { (name, value) ->
                 builder.header(name, value)
             }
         } else {
-            val carriedCookie = request.header("Cookie") != null
-            if (carriedCookie && !YouTubeStreamUrl.isTrustedPlaybackEndpoint(url)) {
+            if (request.header("Cookie") != null) {
                 throw IOException("Refused untrusted redirect from authenticated YouTube media stream: ${request.url.host}")
             }
             builder.removeHeader("Cookie")

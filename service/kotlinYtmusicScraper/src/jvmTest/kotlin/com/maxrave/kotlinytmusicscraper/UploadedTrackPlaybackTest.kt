@@ -97,7 +97,7 @@ class UploadedTrackPlaybackTest {
     }
 
     @Test
-    fun mediaRequestHeadersAttachCookieOnlyForUploadYoutubeUrls() {
+    fun mediaRequestHeadersAttachCookieForTrustedPlaybackUrlsOnly() {
         val ytmusic = Ytmusic()
         ytmusic.cookie = "PREF=1; SAPISID=test_cookie_value"
 
@@ -108,9 +108,16 @@ class UploadedTrackPlaybackTest {
         assertEquals("*/*", uploadHeaders[HttpHeaders.Accept])
         assertTrue(!uploadHeaders[HttpHeaders.UserAgent].isNullOrBlank())
 
-        assertTrue(ytmusic.mediaRequestHeaders("https://rr1---sn-abc.googlevideo.com/videoplayback?itag=251").isEmpty())
+        val googlevideoHeaders = ytmusic.mediaRequestHeaders("https://rr1---sn-abc.googlevideo.com/videoplayback?itag=251")
+        assertEquals("PREF=1; SAPISID=test_cookie_value", googlevideoHeaders[HttpHeaders.Cookie])
+        assertEquals("https://music.youtube.com", googlevideoHeaders[HttpHeaders.Origin])
+        assertEquals("https://music.youtube.com/", googlevideoHeaders[HttpHeaders.Referrer])
+        assertEquals("*/*", googlevideoHeaders[HttpHeaders.Accept])
+        assertTrue(!googlevideoHeaders[HttpHeaders.UserAgent].isNullOrBlank())
+
         assertTrue(ytmusic.mediaRequestHeaders("https://music.youtube.com/watch?v=123").isEmpty())
         assertTrue(ytmusic.mediaRequestHeaders("https://example.com/videoplayback").isEmpty())
+        assertTrue(ytmusic.mediaRequestHeaders("http://rr1---sn-abc.googlevideo.com/videoplayback?itag=251").isEmpty())
     }
 
     @Test

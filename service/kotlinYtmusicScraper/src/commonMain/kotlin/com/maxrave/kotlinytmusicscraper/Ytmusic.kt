@@ -485,7 +485,7 @@ class Ytmusic {
             contentType(ContentType.Application.Json)
         }
 
-    suspend fun test403Error(url: String): Boolean = httpClient.get(url).status.value in 200..299
+    suspend fun test403Error(url: String): Boolean = !is403Url(url)
 
     suspend fun player(
         client: YouTubeClient,
@@ -535,14 +535,14 @@ class Ytmusic {
     internal fun hasAuthenticatedSession(): Boolean = cookie?.let { youtubeMusicAuthorization(it) } != null
 
     /**
-     * Request headers required to fetch direct YouTube-hosted playback media (such as private
-     * YouTube Music uploads on `https://rr*---sn-*.c.youtube.com/videoplayback`).
+     * Request headers for trusted YouTube / GoogleVideo `/videoplayback` media endpoints
+     * (`*.youtube.com/videoplayback` and `*.googlevideo.com/videoplayback` over HTTPS port 443),
+     * attaching YouTube Music web headers and the signed-in session `Cookie` when available.
      *
-     * Returns an empty map for any URL that is not a trusted HTTPS `*.youtube.com/videoplayback`
-     * endpoint so session cookies are never sent to unrelated hosts.
+     * Returns an empty map for any untrusted URL so session cookies are never sent off-origin.
      */
     fun mediaRequestHeaders(url: String): Map<String, String> {
-        if (!YouTubeStreamUrl.requiresYouTubeCookie(url)) return emptyMap()
+        if (!YouTubeStreamUrl.isTrustedPlaybackEndpoint(url)) return emptyMap()
         return buildMap {
             put(HttpHeaders.UserAgent, WEB_REMIX.userAgent)
             put(HttpHeaders.Accept, "*/*")
@@ -952,7 +952,7 @@ class Ytmusic {
         client: YouTubeClient,
         videoId: String,
     ) = httpClient.post("next") {
-        ytClient(client, setLogin = false)
+        ytClient(client, setLogin = !cookie.isNullOrEmpty())
         setBody(
             BrowseBody(
                 context = client.toContext(locale, visitorData),
@@ -1056,7 +1056,7 @@ class Ytmusic {
         client: YouTubeClient,
         input: String,
     ) = httpClient.post("music/get_search_suggestions") {
-        ytClient(client)
+        ytClient(client, setLogin = !cookie.isNullOrEmpty())
         setBody(
             GetSearchSuggestionsBody(
                 context = client.toContext(locale, visitorData),
@@ -1070,7 +1070,7 @@ class Ytmusic {
         videoIds: List<String>?,
         playlistId: String?,
     ) = httpClient.post("music/get_queue") {
-        ytClient(client)
+        ytClient(client, setLogin = !cookie.isNullOrEmpty())
         setBody(
             GetQueueBody(
                 context = client.toContext(locale, visitorData),
@@ -1528,7 +1528,7 @@ class Ytmusic {
     suspend fun is403Url(url: String): Boolean {
         return try {
             val client = getMediaProbeClient()
-            val startedWithYouTubeAuth = YouTubeStreamUrl.requiresYouTubeCookie(url)
+            val startedTrustedMedia = YouTubeStreamUrl.isTrustedPlaybackEndpoint(url)
             var currentUrl = url
             repeat(6) {
                 val response =
@@ -1538,8 +1538,8 @@ class Ytmusic {
                 val code = response.status.value
                 if (code in 300..399) {
                     val location = response.headers[HttpHeaders.Location] ?: return true
-                    if (startedWithYouTubeAuth && !YouTubeStreamUrl.isTrustedPlaybackEndpoint(location)) {
-                        Logger.w("Auth", "Blocked untrusted redirect while probing upload stream")
+                    if (startedTrustedMedia && !YouTubeStreamUrl.isTrustedPlaybackEndpoint(location)) {
+                        Logger.w("Auth", "Blocked untrusted redirect while probing media stream")
                         return true
                     }
                     currentUrl = location

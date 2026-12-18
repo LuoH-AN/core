@@ -24,13 +24,14 @@ internal const val YOUTUBE_MUSIC_ORIGIN = "https://music.youtube.com"
 internal fun youtubeMusicAuthorization(
     cookie: String,
     epochSecond: Long = currentEpochSecond(),
+    origin: String = YOUTUBE_MUSIC_ORIGIN,
 ): String? {
     val cookies = parseCookieString(cookie)
     val sapisid =
         cookies["SAPISID"]?.takeIf(String::isNotBlank)
             ?: cookies["__Secure-3PAPISID"]?.takeIf(String::isNotBlank)
             ?: return null
-    val hash = sha1("$epochSecond $sapisid $YOUTUBE_MUSIC_ORIGIN")
+    val hash = sha1("$epochSecond $sapisid $origin")
     return "SAPISIDHASH ${epochSecond}_$hash"
 }
 

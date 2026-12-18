@@ -38,9 +38,12 @@ actual class Extractor {
 
     actual fun logIn(cookie: String?) {
         synchronized(pipePipeLock) {
-            ServiceList.YouTube.tokens = cookie ?: ""
+            val normalized = cookie?.takeIf(String::isNotBlank)
+            ServiceList.YouTube.tokens = normalized ?: ""
+            newPipeDownloader.cookie = normalized
+            braveNewPipeDownloader.cookie = normalized
             // The visionos player request is anonymous; tv_samsung sends the saved login session.
-            NewPipe.setYoutubePlayerClient(if (cookie.isNullOrEmpty()) ANONYMOUS_CLIENT else AUTHENTICATED_CLIENT)
+            NewPipe.setYoutubePlayerClient(if (normalized == null) ANONYMOUS_CLIENT else AUTHENTICATED_CLIENT)
         }
     }
 
@@ -147,7 +150,8 @@ actual class Extractor {
                 Logger.d(TAG, "PipePipe[$client/$tier] missing required itags for $videoId (got=${pipeResult.map { it.first }})")
                 return null
             }
-            if (!pipeResult.headCheckRandomStream()) {
+            val activeCookie = ServiceList.YouTube.tokens.takeIf(String::isNotBlank)
+            if (!pipeResult.headCheckRandomStream(activeCookie)) {
                 Logger.d(TAG, "PipePipe[$client/$tier] stream URL HEAD check failed (non 2xx) for $videoId")
                 // A rejected URL is the one symptom of a stale player table: the signature is
                 // well-formed and still wrong, so nothing threw on the way here. Only the on-device

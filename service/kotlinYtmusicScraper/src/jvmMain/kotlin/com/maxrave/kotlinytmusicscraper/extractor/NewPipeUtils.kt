@@ -2,6 +2,8 @@ package com.maxrave.kotlinytmusicscraper.extractor
 
 import com.maxrave.kotlinytmusicscraper.models.YouTubeClient
 import com.maxrave.kotlinytmusicscraper.models.response.PlayerResponse
+import com.maxrave.kotlinytmusicscraper.utils.YOUTUBE_MUSIC_ORIGIN
+import com.maxrave.kotlinytmusicscraper.utils.youtubeMusicAuthorization
 import com.maxrave.logger.Logger
 import dev.maxrave.pipepipe.extractor.NewPipe
 import dev.maxrave.pipepipe.extractor.downloader.CancellableCall
@@ -21,6 +23,9 @@ import java.net.Proxy
 class NewPipeDownloaderImpl(
     proxy: Proxy?,
 ) : Downloader() {
+    @Volatile
+    var cookie: String? = null
+
     private val client =
         OkHttpClient
             .Builder()
@@ -93,14 +98,16 @@ class NewPipeDownloaderImpl(
     }
 
     private fun buildOkHttpRequest(request: Request): okhttp3.Request {
+        val url = request.url()
+        val headers = request.headers()
         val builder =
             okhttp3.Request
                 .Builder()
                 .method(request.httpMethod(), request.dataToSend()?.toRequestBody())
-                .url(request.url())
+                .url(url)
                 .addHeader("User-Agent", YouTubeClient.USER_AGENT_WEB)
 
-        request.headers().forEach { (headerName, headerValueList) ->
+        headers.forEach { (headerName, headerValueList) ->
             if (headerValueList.size > 1) {
                 builder.removeHeader(headerName)
                 headerValueList.forEach { headerValue ->
@@ -108,6 +115,30 @@ class NewPipeDownloaderImpl(
                 }
             } else if (headerValueList.size == 1) {
                 builder.header(headerName, headerValueList[0])
+            }
+        }
+
+        val activeCookie = cookie?.takeIf(String::isNotBlank)
+        val hasCookie = headers.keys.any { it.equals("Cookie", ignoreCase = true) }
+        val effectiveUserAgent =
+            headers.entries
+                .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
+                ?.value
+                ?.firstOrNull()
+                ?: YouTubeClient.USER_AGENT_WEB
+        if (activeCookie != null && !hasCookie && effectiveUserAgent.startsWith("Mozilla/")) {
+            val origin =
+                when {
+                    url.startsWith("https://music.youtube.com/") -> YOUTUBE_MUSIC_ORIGIN
+                    url.startsWith("https://www.youtube.com/") -> "https://www.youtube.com"
+                    else -> null
+                }
+            if (origin != null) {
+                builder.header("Cookie", activeCookie)
+                builder.header("Origin", origin)
+                youtubeMusicAuthorization(activeCookie, origin = origin)?.let { auth ->
+                    builder.header("Authorization", auth)
+                }
             }
         }
         return builder.build()
