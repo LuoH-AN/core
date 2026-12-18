@@ -44,9 +44,10 @@ actual class Extractor {
 
     actual fun newPipePlayer(videoId: String): List<Pair<Int, String>> {
         synchronized(pipePipeLock) {
+            // Try visionos first (tokenless, no pre-roll ad 403 window), then tv_samsung if logged in.
             val clients =
                 if (ServiceList.YouTube.tokens.isNotEmpty()) {
-                    listOf(AUTHENTICATED_CLIENT, ANONYMOUS_CLIENT)
+                    listOf(ANONYMOUS_CLIENT, AUTHENTICATED_CLIENT)
                 } else {
                     listOf(ANONYMOUS_CLIENT)
                 }

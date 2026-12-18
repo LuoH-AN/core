@@ -58,9 +58,10 @@ actual class Extractor {
         // When signed in, try the authenticated tv_samsung client first so bot-checked / VPN IPs
         // do not fail with LOGIN_REQUIRED, then fall back to anonymous visionos if needed.
         synchronized(pipePipeLock) {
+            // Try visionos first (tokenless, no pre-roll ad 403 window), then tv_samsung if logged in.
             val clients =
                 if (ServiceList.YouTube.tokens.isNotEmpty()) {
-                    listOf(AUTHENTICATED_CLIENT, ANONYMOUS_CLIENT)
+                    listOf(ANONYMOUS_CLIENT, AUTHENTICATED_CLIENT)
                 } else {
                     listOf(ANONYMOUS_CLIENT)
                 }

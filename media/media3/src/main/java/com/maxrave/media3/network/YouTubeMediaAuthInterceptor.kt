@@ -29,8 +29,16 @@ internal class YouTubeMediaAuthInterceptor(
         val builder = request.newBuilder()
 
         if (YouTubeStreamUrl.isTrustedPlaybackEndpoint(url)) {
-            streamRepository.getStreamHeaders(url).forEach { (name, value) ->
-                builder.header(name, value)
+            builder.header("Accept-Encoding", "identity")
+            val headers = streamRepository.getStreamHeaders(url)
+            if (headers.isEmpty()) {
+                builder.removeHeader("Cookie")
+                builder.removeHeader("Origin")
+                builder.removeHeader("Referer")
+            } else {
+                headers.forEach { (name, value) ->
+                    builder.header(name, value)
+                }
             }
         } else {
             if (request.header("Cookie") != null) {

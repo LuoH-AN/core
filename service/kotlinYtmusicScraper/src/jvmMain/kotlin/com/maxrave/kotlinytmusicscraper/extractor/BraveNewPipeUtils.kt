@@ -32,10 +32,11 @@ private val streamHealthCheckClient: OkHttpClient by lazy {
 }
 
 /**
- * Pick one random URL whose itag belongs to [ITAG.AUDIO] or [ITAG.VIDEO] and HEAD it. Returns true
- * only when the response code is in the 200..299 range. Attaches YouTube Music web headers and the
- * active session cookie for trusted YouTube/GoogleVideo `/videoplayback` endpoints and validates
- * every redirect hop so cookies are never sent to untrusted hosts.
+ * Pick one random URL whose itag belongs to [ITAG.AUDIO] or [ITAG.VIDEO] and probe it. Returns true
+ * only when the response code is in the 200..299 range. Attaches client-appropriate headers for
+ * trusted YouTube/GoogleVideo `/videoplayback` endpoints (omitting web Origin/Cookie on anonymous
+ * device clients like VISIONOS/ANDROID_VR), validates every redirect hop, and falls back to a
+ * bounded Range GET if HEAD returns 403/405.
  */
 internal fun List<Pair<Int, String>>.headCheckRandomStream(cookie: String? = null): Boolean {
     val required = ITAG.AUDIO + ITAG.VIDEO
@@ -43,20 +44,39 @@ internal fun List<Pair<Int, String>>.headCheckRandomStream(cookie: String? = nul
     return runCatching {
         val startedTrusted = YouTubeStreamUrl.isTrustedPlaybackEndpoint(candidate.second)
         var currentUrl = candidate.second
+        fun applyProbeHeaders(
+            builder: okhttp3.Request.Builder,
+            url: String,
+        ) {
+            builder.header("Accept-Encoding", "identity")
+            if (!YouTubeStreamUrl.isTrustedPlaybackEndpoint(url)) return
+            val clientParam =
+                Regex("""[?&]c=([^&]+)""", RegexOption.IGNORE_CASE)
+                    .find(url)
+                    ?.groupValues
+                    ?.get(1)
+                    ?.uppercase()
+            if (
+                !YouTubeStreamUrl.requiresYouTubeCookie(url) &&
+                (clientParam == "VISIONOS" || clientParam == "ANDROID_VR" || clientParam == "TVHTML5_SIMPLY")
+            ) {
+                return
+            }
+            builder
+                .header("User-Agent", YouTubeClient.METROLIST_WEB_REMIX.userAgent)
+                .header("Accept", "*/*")
+                .header("Origin", YOUTUBE_MUSIC_ORIGIN)
+                .header("Referer", "$YOUTUBE_MUSIC_ORIGIN/")
+            cookie?.takeIf(String::isNotBlank)?.let { builder.header("Cookie", it) }
+        }
+
         repeat(6) {
             val builder =
                 okhttp3.Request
                     .Builder()
                     .head()
                     .url(currentUrl)
-            if (YouTubeStreamUrl.isTrustedPlaybackEndpoint(currentUrl)) {
-                builder
-                    .header("User-Agent", YouTubeClient.WEB_REMIX.userAgent)
-                    .header("Accept", "*/*")
-                    .header("Origin", YOUTUBE_MUSIC_ORIGIN)
-                    .header("Referer", YouTubeClient.WEB_REMIX.referer ?: "$YOUTUBE_MUSIC_ORIGIN/")
-                cookie?.takeIf(String::isNotBlank)?.let { builder.header("Cookie", it) }
-            }
+            applyProbeHeaders(builder, currentUrl)
             streamHealthCheckClient.newCall(builder.build()).execute().use { response ->
                 val code = response.code
                 if (code in 300..399) {
@@ -67,7 +87,20 @@ internal fun List<Pair<Int, String>>.headCheckRandomStream(cookie: String? = nul
                     currentUrl = location
                     return@repeat
                 }
-                return@runCatching code in 200..299
+                if (code in 200..299) return@runCatching true
+                if (code == 403 || code == 405) {
+                    val rangeBuilder =
+                        okhttp3.Request
+                            .Builder()
+                            .get()
+                            .url(currentUrl)
+                            .header("Range", "bytes=0-0")
+                    applyProbeHeaders(rangeBuilder, currentUrl)
+                    return@runCatching streamHealthCheckClient.newCall(rangeBuilder.build()).execute().use { getResp ->
+                        getResp.code in 200..299
+                    }
+                }
+                return@runCatching false
             }
         }
         false

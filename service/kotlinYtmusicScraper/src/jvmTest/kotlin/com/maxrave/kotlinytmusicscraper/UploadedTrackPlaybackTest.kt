@@ -3,9 +3,16 @@ package com.maxrave.kotlinytmusicscraper
 import com.maxrave.domain.utils.MusicVideoType
 import com.maxrave.domain.utils.YouTubeStreamUrl
 import com.maxrave.kotlinytmusicscraper.cipher.FaradayCipherEngine
+import com.maxrave.kotlinytmusicscraper.cipher.decipherMediaFormats
 import com.maxrave.kotlinytmusicscraper.cipher.decipherWebAudioFormats
 import com.maxrave.kotlinytmusicscraper.models.response.GetSearchSuggestionsResponse
 import com.maxrave.kotlinytmusicscraper.models.response.PlayerResponse.StreamingData.Format
+import com.maxrave.kotlinytmusicscraper.potoken.PoTokenException
+import com.maxrave.kotlinytmusicscraper.potoken.extractWebPageAttestationContext
+import com.maxrave.kotlinytmusicscraper.potoken.parseIntegrityTokenData
+import com.maxrave.kotlinytmusicscraper.potoken.requireTrustedAttestationInterpreterUrl
+import com.maxrave.kotlinytmusicscraper.potoken.u8ToBase64
+import com.maxrave.kotlinytmusicscraper.potoken.withPoTokenParameter
 import com.maxrave.kotlinytmusicscraper.utils.youtubeMusicAuthorization
 import io.ktor.http.HttpHeaders
 import io.ktor.http.Url
@@ -108,17 +115,76 @@ class UploadedTrackPlaybackTest {
         assertEquals("*/*", uploadHeaders[HttpHeaders.Accept])
         assertTrue(!uploadHeaders[HttpHeaders.UserAgent].isNullOrBlank())
 
-        val googlevideoHeaders = ytmusic.mediaRequestHeaders("https://rr1---sn-abc.googlevideo.com/videoplayback?itag=251")
+        val googlevideoHeaders = ytmusic.mediaRequestHeaders("https://rr1---sn-abc.googlevideo.com/videoplayback?itag=251&c=WEB_REMIX")
         assertEquals("PREF=1; SAPISID=test_cookie_value", googlevideoHeaders[HttpHeaders.Cookie])
         assertEquals("https://music.youtube.com", googlevideoHeaders[HttpHeaders.Origin])
         assertEquals("https://music.youtube.com/", googlevideoHeaders[HttpHeaders.Referrer])
         assertEquals("*/*", googlevideoHeaders[HttpHeaders.Accept])
         assertTrue(!googlevideoHeaders[HttpHeaders.UserAgent].isNullOrBlank())
 
+        val creatorHeaders = ytmusic.mediaRequestHeaders("https://rr1---sn-abc.googlevideo.com/videoplayback?itag=251&c=WEB_CREATOR")
+        assertEquals("PREF=1; SAPISID=test_cookie_value", creatorHeaders[HttpHeaders.Cookie])
+        assertEquals("https://studio.youtube.com", creatorHeaders[HttpHeaders.Origin])
+        assertEquals("https://studio.youtube.com/", creatorHeaders[HttpHeaders.Referrer])
+
+        // Anonymous device clients (Metrolist policy) must not send mismatched web Origin/Cookie.
+        assertTrue(ytmusic.mediaRequestHeaders("https://rr1---sn-abc.googlevideo.com/videoplayback?itag=251&c=VISIONOS").isEmpty())
+        assertTrue(ytmusic.mediaRequestHeaders("https://rr1---sn-abc.googlevideo.com/videoplayback?itag=251&c=ANDROID_VR").isEmpty())
+        val kidsHeaders = ytmusic.mediaRequestHeaders("https://rr1---sn-abc.googlevideo.com/videoplayback?itag=251&c=ANDROID_KIDS")
+        assertNull(kidsHeaders[HttpHeaders.Cookie])
+        assertNull(kidsHeaders[HttpHeaders.Origin])
+        assertTrue(!kidsHeaders[HttpHeaders.UserAgent].isNullOrBlank())
+
         assertTrue(ytmusic.mediaRequestHeaders("https://music.youtube.com/watch?v=123").isEmpty())
         assertTrue(ytmusic.mediaRequestHeaders("https://example.com/videoplayback").isEmpty())
         assertTrue(ytmusic.mediaRequestHeaders("http://rr1---sn-abc.googlevideo.com/videoplayback?itag=251").isEmpty())
     }
+
+    @Test
+    fun poTokenHelpersParseChallengeValidateInterpreterAndAppendPot() {
+        val html =
+            """
+            <script>
+            ytcfg.set({"EVENT_ID":"ev-12345","HL":"en"});
+            window.ytAtN("x", { R: '{"bgChallenge":{"program":"abc","globalName":"bg","interpreterHash":"h","interpreterUrl":{"privateDoNotAccessOrElseTrustedResourceUrlWrappedValue":"//www.google.com/js/th/0123456789abcdef0123456789.js"}}}' });
+            </script>
+            """.trimIndent()
+        val ctx = extractWebPageAttestationContext(html)
+        assertEquals("ev-12345", ctx?.eventId)
+        assertTrue(ctx?.challenge?.contains("bgChallenge") == true)
+
+        assertEquals(
+            "https://www.google.com/js/th/0123456789abcdef0123456789.js",
+            requireTrustedAttestationInterpreterUrl("//www.google.com/js/th/0123456789abcdef0123456789.js"),
+        )
+        assertTrue(
+            runCatching { requireTrustedAttestationInterpreterUrl("https://evil.example/botguard.js") }.exceptionOrNull() is PoTokenException,
+        )
+
+        val integrity = parseIntegrityTokenData("""["AQID", 43200]""")
+        assertEquals(43200L, integrity.lifetimeSeconds)
+        assertEquals("new Uint8Array([1,2,3])", integrity.tokenJavaScript)
+        assertEquals("AQID", u8ToBase64("1,2,3"))
+
+        val withPot = "https://rr1---sn-abc.googlevideo.com/videoplayback?itag=251".withPoTokenParameter("tok+1/2=")
+        assertTrue(withPot.contains("&pot=tok%2B1%2F2%3D"))
+        assertEquals(withPot, withPot.withPoTokenParameter("other"))
+    }
+
+    @Test
+    fun decipherMediaFormatsAppendsPoTokenAndCpn() =
+        runBlocking {
+            val baseUrl = "https://rr1---sn-abc.googlevideo.com/videoplayback?clen=512&c=WEB_REMIX"
+            val formats =
+                listOf(audio(baseUrl)).decipherMediaFormats(
+                    cpn = "cpn123",
+                    poToken = "poTokXYZ",
+                    includeVideo = true,
+                ) { _, _ -> FaradayCipherEngine.DecodeResult(emptyMap(), emptyMap()) }
+            val resolvedUrl = Url(checkNotNull(formats.single().url))
+            assertEquals("cpn123", resolvedUrl.parameters["cpn"])
+            assertEquals("poTokXYZ", resolvedUrl.parameters["pot"])
+        }
 
     @Test
     fun searchSuggestionsDecodeWhenSectionRendererIsMissing() {

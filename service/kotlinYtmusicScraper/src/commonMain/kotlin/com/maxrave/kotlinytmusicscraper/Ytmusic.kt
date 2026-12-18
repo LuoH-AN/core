@@ -3,16 +3,27 @@ package com.maxrave.kotlinytmusicscraper
 import com.maxrave.domain.extension.now
 import com.maxrave.domain.utils.YouTubeStreamUrl
 import com.maxrave.kotlinytmusicscraper.cipher.FaradayCipherEngine
+import com.maxrave.kotlinytmusicscraper.cipher.decipherMediaFormats
 import com.maxrave.kotlinytmusicscraper.cipher.decipherWebAudioFormats
+import com.maxrave.kotlinytmusicscraper.extractor.ExtractSource
 import com.maxrave.kotlinytmusicscraper.extractor.Extractor
+import com.maxrave.kotlinytmusicscraper.extractor.audioTrackRank
+import com.maxrave.kotlinytmusicscraper.extractor.contentLengthOf
 import com.maxrave.kotlinytmusicscraper.models.Context
 import com.maxrave.kotlinytmusicscraper.models.SongItem
 import com.maxrave.kotlinytmusicscraper.models.WatchEndpoint
 import com.maxrave.kotlinytmusicscraper.models.YouTubeClient
 import com.maxrave.kotlinytmusicscraper.models.YouTubeClient.Companion.ANDROID
 import com.maxrave.kotlinytmusicscraper.models.YouTubeClient.Companion.IOS
+import com.maxrave.kotlinytmusicscraper.models.YouTubeClient.Companion.METROLIST_ANDROID_KIDS
+import com.maxrave.kotlinytmusicscraper.models.YouTubeClient.Companion.METROLIST_IOS_PRODUCER
+import com.maxrave.kotlinytmusicscraper.models.YouTubeClient.Companion.METROLIST_VISIONOS_0_1
+import com.maxrave.kotlinytmusicscraper.models.YouTubeClient.Companion.METROLIST_WEB_CREATOR
+import com.maxrave.kotlinytmusicscraper.models.YouTubeClient.Companion.METROLIST_WEB_REMIX
 import com.maxrave.kotlinytmusicscraper.models.YouTubeClient.Companion.TVHTML5
 import com.maxrave.kotlinytmusicscraper.models.YouTubeClient.Companion.WEB_REMIX
+import com.maxrave.kotlinytmusicscraper.potoken.PlatformPoTokenProvider
+import com.maxrave.kotlinytmusicscraper.potoken.PoTokenResult
 import com.maxrave.kotlinytmusicscraper.models.YouTubeLocale
 import com.maxrave.kotlinytmusicscraper.models.body.AccountMenuBody
 import com.maxrave.kotlinytmusicscraper.models.body.BrowseBody
@@ -44,6 +55,7 @@ import io.ktor.client.engine.ProxyConfig
 import io.ktor.client.plugins.ClientRequestException
 import io.ktor.client.plugins.HttpRedirect
 import io.ktor.client.plugins.HttpResponseValidator
+import io.ktor.client.plugins.expectSuccess
 import io.ktor.client.plugins.compression.ContentEncoding
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.plugins.contentnegotiation.exclude
@@ -59,6 +71,7 @@ import io.ktor.client.request.header
 import io.ktor.client.request.headers
 import io.ktor.client.request.parameter
 import io.ktor.client.request.post
+import io.ktor.client.request.prepareGet
 import io.ktor.client.request.prepareRequest
 import io.ktor.client.request.forms.submitForm
 import io.ktor.client.request.setBody
@@ -69,23 +82,38 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.Parameters
+import io.ktor.http.URLBuilder
+import io.ktor.http.Url
 import io.ktor.http.contentType
+import io.ktor.http.takeFrom
 import io.ktor.http.userAgent
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.serialization.kotlinx.protobuf.protobuf
 import io.ktor.serialization.kotlinx.xml.xml
+import io.ktor.utils.io.readAvailable
 import io.ktor.utils.io.readRemaining
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toInstant
 import kotlinx.io.readByteArray
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonPrimitive
 import nl.adaptivity.xmlutil.XmlDeclMode
 import nl.adaptivity.xmlutil.serialization.XML
 import okio.FileSystem
@@ -103,6 +131,16 @@ private const val DOWNLOAD_USER_AGENT =
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 private const val DEFAULT_PARALLEL_DOWNLOADS = 4
 private const val CHUNK_SIZE = 1024L * 1024L // 1MB per chunk
+private const val MAX_MEDIA_REDIRECTS = 5
+private const val PO_TOKEN_WAIT_TIMEOUT_MS = 18_000L
+private val AUDIO_CONTENT_RANGE_REGEX = Regex("""bytes (\d+)-(\d+)/(\d+)""")
+private val SW_VISITOR_DATA_REGEX = Regex("""^Cg[t|s]""")
+
+internal data class MetrolistExtractOutcome(
+    val response: PlayerResponse,
+    val sourceLabel: String,
+    val isLiveDetected: Boolean = false,
+)
 
 class Ytmusic {
     val normalJson =
@@ -114,14 +152,14 @@ class Ytmusic {
     private var httpClient = createClient()
     private var downloadClient: HttpClient? = null
     private var mediaProbeClient: HttpClient? = null
+    private val poTokenProvider = PlatformPoTokenProvider()
+    private val visitorDataMutex = Mutex()
+    private var cachedAnonymousVisitorData: String? = null
 
     private fun getDownloadClient(): HttpClient =
         downloadClient ?: HttpClient(getEngine()) {
-            expectSuccess = true
-            install(HttpRedirect) {
-                checkHttpMethod = false
-                allowHttpsDowngrade = true
-            }
+            expectSuccess = false
+            followRedirects = false
             if (proxy != null) {
                 engine {
                     proxy = this@Ytmusic.proxy
@@ -182,6 +220,7 @@ class Ytmusic {
             downloadClient = null
             mediaProbeClient?.close()
             mediaProbeClient = null
+            poTokenProvider.updateProxy(value)
         }
 
     private val extractor = Extractor()
@@ -535,21 +574,464 @@ class Ytmusic {
     internal fun hasAuthenticatedSession(): Boolean = cookie?.let { youtubeMusicAuthorization(it) } != null
 
     /**
-     * Request headers for trusted YouTube / GoogleVideo `/videoplayback` media endpoints
-     * (`*.youtube.com/videoplayback` and `*.googlevideo.com/videoplayback` over HTTPS port 443),
-     * attaching YouTube Music web headers and the signed-in session `Cookie` when available.
+     * Request headers for trusted YouTube and GoogleVideo `/videoplayback` media endpoints over
+     * HTTPS port 443, following Metrolist's per-client header policy:
+     * - Private uploads (youtube.com host) always send YouTube Music web headers and session cookie.
+     * - Anonymous device clients (VISIONOS, ANDROID_VR, TVHTML5_SIMPLY) omit web Origin/Cookie so
+     *   GVS does not reject tokenless URLs for mismatched client headers.
+     * - WEB_CREATOR uses studio.youtube.com Origin/Referer; WEB_REMIX and other web/TV clients use
+     *   music.youtube.com Origin/Referer plus the signed-in session cookie when available.
      *
      * Returns an empty map for any untrusted URL so session cookies are never sent off-origin.
      */
     fun mediaRequestHeaders(url: String): Map<String, String> {
         if (!YouTubeStreamUrl.isTrustedPlaybackEndpoint(url)) return emptyMap()
+        if (YouTubeStreamUrl.requiresYouTubeCookie(url)) {
+            return buildMap {
+                put(HttpHeaders.UserAgent, METROLIST_WEB_REMIX.userAgent)
+                put(HttpHeaders.Accept, "*/*")
+                put(HttpHeaders.Origin, YOUTUBE_MUSIC_ORIGIN)
+                put(HttpHeaders.Referrer, "$YOUTUBE_MUSIC_ORIGIN/")
+                cookie?.takeIf(String::isNotBlank)?.let { put(HttpHeaders.Cookie, it) }
+            }
+        }
+        val clientParam = runCatching { Url(url).parameters["c"]?.uppercase() }.getOrNull()
+        if (clientParam == "VISIONOS" || clientParam == "ANDROID_VR" || clientParam == "TVHTML5_SIMPLY") {
+            return emptyMap()
+        }
+        if (clientParam == "ANDROID_KIDS") {
+            return mapOf(
+                HttpHeaders.UserAgent to METROLIST_ANDROID_KIDS.userAgent,
+                HttpHeaders.Accept to "*/*",
+            )
+        }
+        if (clientParam == "IOS_PRODUCER") {
+            return mapOf(
+                HttpHeaders.UserAgent to METROLIST_IOS_PRODUCER.userAgent,
+                HttpHeaders.Accept to "*/*",
+            )
+        }
+        if (clientParam == "WEB_CREATOR") {
+            return buildMap {
+                put(HttpHeaders.UserAgent, METROLIST_WEB_CREATOR.userAgent)
+                put(HttpHeaders.Accept, "*/*")
+                put(HttpHeaders.Origin, "https://studio.youtube.com")
+                put(HttpHeaders.Referrer, "https://studio.youtube.com/")
+                cookie?.takeIf(String::isNotBlank)?.let { put(HttpHeaders.Cookie, it) }
+            }
+        }
         return buildMap {
-            put(HttpHeaders.UserAgent, WEB_REMIX.userAgent)
+            put(HttpHeaders.UserAgent, METROLIST_WEB_REMIX.userAgent)
             put(HttpHeaders.Accept, "*/*")
             put(HttpHeaders.Origin, YOUTUBE_MUSIC_ORIGIN)
-            put(HttpHeaders.Referrer, WEB_REMIX.referer ?: "$YOUTUBE_MUSIC_ORIGIN/")
+            put(HttpHeaders.Referrer, "$YOUTUBE_MUSIC_ORIGIN/")
             cookie?.takeIf(String::isNotBlank)?.let { put(HttpHeaders.Cookie, it) }
         }
+    }
+
+    private suspend fun ensureVisitorData(): String? {
+        visitorData?.takeIf(String::isNotBlank)?.let { return it }
+        cachedAnonymousVisitorData?.takeIf(String::isNotBlank)?.let { return it }
+        return visitorDataMutex.withLock {
+            visitorData?.takeIf(String::isNotBlank)?.let { return@withLock it }
+            cachedAnonymousVisitorData?.takeIf(String::isNotBlank)?.let { return@withLock it }
+            runCatching {
+                val raw = getSwJsData().bodyAsText()
+                val jsonText = if (raw.length > 5) raw.substring(5) else raw
+                Json
+                    .parseToJsonElement(jsonText)
+                    .jsonArray[0]
+                    .jsonArray[2]
+                    .jsonArray
+                    .first { (it as? JsonPrimitive)?.content?.let(SW_VISITOR_DATA_REGEX::containsMatchIn) == true }
+                    .jsonPrimitive
+                    .content
+            }.getOrNull()?.also { fetched ->
+                cachedAnonymousVisitorData = fetched
+            }
+        }
+    }
+
+    private suspend fun metrolistPlayerRequest(
+        client: YouTubeClient,
+        videoId: String,
+        playlistId: String?,
+        cpn: String,
+        signatureTimestamp: Int? = null,
+        poToken: String? = null,
+        requestVisitorData: String? = null,
+        setLogin: Boolean = false,
+    ): PlayerResponse? {
+        val (endpoint, origin, referer) =
+            when {
+                client.useMusicPlayerEndpoint || client.clientName == "WEB_REMIX" -> {
+                    Triple("https://music.youtube.com/youtubei/v1/player", YOUTUBE_MUSIC_ORIGIN, "$YOUTUBE_MUSIC_ORIGIN/")
+                }
+
+                client.clientName == "WEB_CREATOR" -> {
+                    Triple("https://studio.youtube.com/youtubei/v1/player", "https://studio.youtube.com", "https://studio.youtube.com/")
+                }
+
+                else -> {
+                    Triple("https://www.youtube.com/youtubei/v1/player", "https://www.youtube.com", "https://www.youtube.com/")
+                }
+            }
+        val activeCookie = cookie?.takeIf(String::isNotBlank)
+        val useAuth = setLogin && client.loginSupported && activeCookie != null
+        return runCatching {
+            val response =
+                httpClient.post(endpoint) {
+                    expectSuccess = false
+                    contentType(ContentType.Application.Json)
+                    headers {
+                        append("X-Goog-Api-Format-Version", "1")
+                        append("X-YouTube-Client-Name", "${client.xClientName ?: 1}")
+                        append("X-YouTube-Client-Version", client.clientVersion)
+                        append(HttpHeaders.Origin, origin)
+                        append("X-Origin", origin)
+                        append(HttpHeaders.Referrer, referer)
+                        append(HttpHeaders.AcceptLanguage, locale.hl)
+                        requestVisitorData?.takeIf(String::isNotBlank)?.let {
+                            append("X-Goog-Visitor-Id", it)
+                        }
+                        if (useAuth) {
+                            append(HttpHeaders.Cookie, activeCookie)
+                            append("X-Goog-AuthUser", authUser.toString())
+                            pageId?.takeIf(String::isNotBlank)?.let { append("X-Goog-Pageid", it) }
+                            youtubeMusicAuthorization(activeCookie, origin = origin)?.let { auth ->
+                                append(HttpHeaders.Authorization, auth)
+                            }
+                        }
+                    }
+                    userAgent(client.userAgent)
+                    parameter("prettyPrint", false)
+                    setBody(
+                        PlayerBody(
+                            context =
+                                client.toContext(
+                                    locale = locale,
+                                    visitorData = requestVisitorData,
+                                    dataSyncId = if (useAuth) dataSyncId else null,
+                                ),
+                            videoId = videoId,
+                            playlistId = playlistId,
+                            cpn = cpn,
+                            contentCheckOk = true,
+                            racyCheckOk = true,
+                            videoCheckOk = if (client.useMusicPlayerEndpoint) null else true,
+                            playbackContext =
+                                if (client.useSignatureTimestamp && signatureTimestamp != null) {
+                                    PlayerBody.PlaybackContext(
+                                        contentPlaybackContext =
+                                            PlayerBody.PlaybackContext.ContentPlaybackContext(
+                                                html5Preference = if (client.useMusicPlayerEndpoint) null else "HTML5_PREF_WANTS",
+                                                signatureTimestamp = signatureTimestamp,
+                                            ),
+                                    )
+                                } else {
+                                    null
+                                },
+                            serviceIntegrityDimensions =
+                                poToken?.takeIf(String::isNotBlank)?.let {
+                                    PlayerBody.ServiceIntegrityDimensions(poToken = it)
+                                },
+                        ),
+                    )
+                }
+            if (response.status.value !in 200..299) {
+                Logger.d(TAG, "Metrolist player[${client.clientName}] returned HTTP ${response.status.value} for $videoId")
+                return@runCatching null
+            }
+            normalJson.decodeFromString(PlayerResponse.serializer(), response.bodyAsText())
+        }.onFailure {
+            if (it is CancellationException) throw it
+            Logger.d(TAG, "Metrolist player[${client.clientName}] failed for $videoId: ${it.message}")
+        }.getOrNull()
+    }
+
+    /**
+     * Metrolist-style multi-client stream extraction with on-device Android BotGuard PO Token
+     * minting (`WEB_REMIX`, `WEB_CREATOR`, visitor-backed `VISIONOS 0.1`, and `ANDROID_KIDS`).
+     */
+    internal suspend fun metrolistExtractPlayer(
+        videoId: String,
+        playlistId: String?,
+        cpn: String,
+        noLogIn: Boolean = false,
+        preferredAudioLanguage: String? = null,
+    ): MetrolistExtractOutcome? =
+        coroutineScope {
+            val session = Triple(cookie, authUser, pageId)
+            val activeCookie = if (!noLogIn && hasAuthenticatedSession()) session.first?.takeIf(String::isNotBlank) else null
+            val activeVisitorData = ensureVisitorData()
+            val cipherEngine = extractor.playbackCipherEngine
+
+            var sharedPoTokenJob: Deferred<PoTokenResult?>? = null
+            fun getPoTokenDeferred(tokenCookie: String?): Deferred<PoTokenResult?> {
+                val existing = sharedPoTokenJob
+                if (existing != null) return existing
+                return async {
+                    if (!poTokenProvider.isSupported || activeVisitorData.isNullOrBlank()) {
+                        null
+                    } else {
+                        withTimeoutOrNull(PO_TOKEN_WAIT_TIMEOUT_MS) {
+                            poTokenProvider.getPoToken(videoId, activeVisitorData, tokenCookie)
+                        }
+                    }
+                }.also { sharedPoTokenJob = it }
+            }
+
+            // When signed in on Android, start BotGuard PO token minting immediately so it overlaps
+            // with the WEB_REMIX player request and Faraday playerInfo lookup.
+            if (activeCookie != null && poTokenProvider.isSupported && !activeVisitorData.isNullOrBlank()) {
+                getPoTokenDeferred(activeCookie)
+            }
+
+            suspend fun tryWebClient(
+                client: YouTubeClient,
+                setLogin: Boolean,
+            ): MetrolistExtractOutcome? {
+                val tokenCookie = if (setLogin) activeCookie else null
+                repeat(2) { attempt ->
+                    val playerInfo = cipherEngine.playerInfo() ?: return null
+                    if (session != Triple(cookie, authUser, pageId)) return null
+                    val tokenDeferred =
+                        if (attempt == 0) {
+                            getPoTokenDeferred(tokenCookie)
+                        } else {
+                            async {
+                                if (!poTokenProvider.isSupported || activeVisitorData.isNullOrBlank()) {
+                                    null
+                                } else {
+                                    withTimeoutOrNull(PO_TOKEN_WAIT_TIMEOUT_MS) {
+                                        poTokenProvider.getPoToken(videoId, activeVisitorData, tokenCookie)
+                                    }
+                                }
+                            }
+                        }
+
+                    var response =
+                        metrolistPlayerRequest(
+                            client = client,
+                            videoId = videoId,
+                            playlistId = playlistId,
+                            cpn = cpn,
+                            signatureTimestamp = playerInfo.signatureTimestamp,
+                            poToken = null,
+                            requestVisitorData = activeVisitorData,
+                            setLogin = setLogin,
+                        ) ?: return null
+
+                    if (response.videoDetails?.isLive == true) {
+                        return MetrolistExtractOutcome(response, "live", isLiveDetected = true)
+                    }
+
+                    val poToken = tokenDeferred.await()
+                    if (response.playabilityStatus.status != "OK" && poToken != null) {
+                        response =
+                            metrolistPlayerRequest(
+                                client = client,
+                                videoId = videoId,
+                                playlistId = playlistId,
+                                cpn = cpn,
+                                signatureTimestamp = playerInfo.signatureTimestamp,
+                                poToken = poToken.playerRequestPoToken,
+                                requestVisitorData = activeVisitorData,
+                                setLogin = setLogin,
+                            ) ?: return null
+                        if (response.videoDetails?.isLive == true) {
+                            return MetrolistExtractOutcome(response, "live", isLiveDetected = true)
+                        }
+                    }
+
+                    if (response.playabilityStatus.status != "OK") {
+                        Logger.d(
+                            TAG,
+                            "Metrolist[${client.clientName}] unplayable for $videoId: " +
+                                "${response.playabilityStatus.status} (${response.playabilityStatus.reason})",
+                        )
+                        return null
+                    }
+
+                    val streamingData = response.streamingData ?: return null
+                    val decodedFormats =
+                        runCatching {
+                            (streamingData.adaptiveFormats + streamingData.formats.orEmpty()).decipherMediaFormats(
+                                cpn = cpn,
+                                poToken = poToken?.streamingDataPoToken,
+                                includeVideo = true,
+                            ) { signatures, nParameters ->
+                                cipherEngine.decode(playerInfo.playerId, signatures, nParameters)
+                            }
+                        }.getOrElse { emptyList() }
+                    val audioFormats =
+                        decodedFormats
+                            .filter { it.isAudio && !it.url.isNullOrBlank() }
+                            .sortedBy { format -> format.url?.let { audioTrackRank(it, preferredAudioLanguage) } ?: Int.MAX_VALUE }
+                    val videoFormats = decodedFormats.filter { !it.isAudio && !it.url.isNullOrBlank() }
+                    if (audioFormats.isEmpty() || session != Triple(cookie, authUser, pageId)) return null
+
+                    val sampleUrl = audioFormats.firstNotNullOfOrNull { it.url } ?: return null
+                    if (!is403Url(sampleUrl)) {
+                        val label =
+                            "Metrolist · ${client.clientName}" +
+                                if (poToken != null) " · PoToken" else ""
+                        ExtractSource.record(videoId, label)
+                        Logger.i(TAG, "Stream extracted via $label for $videoId (${audioFormats.size} audio, ${videoFormats.size} video)")
+                        return MetrolistExtractOutcome(
+                            response =
+                                response.copy(
+                                    streamingData =
+                                        streamingData.copy(
+                                            formats = emptyList(),
+                                            adaptiveFormats = audioFormats + videoFormats,
+                                        ),
+                                ),
+                            sourceLabel = label,
+                        )
+                    }
+                    if (attempt == 0) {
+                        Logger.w(TAG, "Metrolist[${client.clientName}] stream probe returned 403 for $videoId; refreshing cipher/token")
+                        cipherEngine.invalidate()
+                        if (poToken != null) poTokenProvider.invalidate()
+                    }
+                }
+                return null
+            }
+
+            suspend fun tryDirectClient(
+                client: YouTubeClient,
+                label: String,
+            ): MetrolistExtractOutcome? {
+                val response =
+                    metrolistPlayerRequest(
+                        client = client,
+                        videoId = videoId,
+                        playlistId = playlistId,
+                        cpn = cpn,
+                        signatureTimestamp = null,
+                        poToken = null,
+                        requestVisitorData = activeVisitorData,
+                        setLogin = false,
+                    ) ?: return null
+
+                if (response.videoDetails?.isLive == true) {
+                    return MetrolistExtractOutcome(response, "live", isLiveDetected = true)
+                }
+                if (response.playabilityStatus.status != "OK") {
+                    Logger.d(
+                        TAG,
+                        "Metrolist[$label] unplayable for $videoId: " +
+                            "${response.playabilityStatus.status} (${response.playabilityStatus.reason})",
+                    )
+                    return null
+                }
+                val streamingData = response.streamingData ?: return null
+                val rawFormats = streamingData.adaptiveFormats + streamingData.formats.orEmpty()
+                val directReady =
+                    rawFormats
+                        .filter { format ->
+                            val u = format.url
+                            !u.isNullOrBlank() && !u.contains("&n=") && !u.contains("?n=")
+                        }.map { format ->
+                            val base = requireNotNull(format.url)
+                            val withCpn =
+                                if (base.contains("cpn=")) base else "$base&cpn=$cpn"
+                            format.copy(
+                                url = withCpn,
+                                signatureCipher = null,
+                                cipher = null,
+                                contentLength = contentLengthOf(withCpn) ?: format.contentLength,
+                            )
+                        }
+                val audioFormats =
+                    directReady
+                        .filter { it.isAudio }
+                        .sortedBy { format -> format.url?.let { audioTrackRank(it, preferredAudioLanguage) } ?: Int.MAX_VALUE }
+                val videoFormats = directReady.filter { !it.isAudio }
+                if (audioFormats.isEmpty()) return null
+
+                val sampleUrl = audioFormats.firstNotNullOfOrNull { it.url } ?: return null
+                if (is403Url(sampleUrl)) {
+                    Logger.d(TAG, "Metrolist[$label] stream probe returned 403 for $videoId")
+                    return null
+                }
+
+                ExtractSource.record(videoId, label)
+                Logger.i(TAG, "Stream extracted via $label for $videoId (${audioFormats.size} audio, ${videoFormats.size} video)")
+                return MetrolistExtractOutcome(
+                    response =
+                        response.copy(
+                            streamingData =
+                                streamingData.copy(
+                                    formats = emptyList(),
+                                    adaptiveFormats = audioFormats + videoFormats,
+                                ),
+                        ),
+                    sourceLabel = label,
+                )
+            }
+
+            if (activeCookie != null) {
+                tryWebClient(METROLIST_WEB_REMIX, setLogin = true)?.let { return@coroutineScope it }
+                tryWebClient(METROLIST_WEB_CREATOR, setLogin = true)?.let { return@coroutineScope it }
+                tryDirectClient(METROLIST_VISIONOS_0_1, "Metrolist · VISIONOS 0.1")?.let { return@coroutineScope it }
+                tryDirectClient(METROLIST_ANDROID_KIDS, "Metrolist · ANDROID_KIDS")?.let { return@coroutineScope it }
+            } else {
+                tryDirectClient(METROLIST_VISIONOS_0_1, "Metrolist · VISIONOS 0.1")?.let { return@coroutineScope it }
+                tryWebClient(METROLIST_WEB_REMIX, setLogin = false)?.let { return@coroutineScope it }
+                tryDirectClient(METROLIST_ANDROID_KIDS, "Metrolist · ANDROID_KIDS")?.let { return@coroutineScope it }
+            }
+            null
+        }
+
+    /**
+     * Metrolist last-resort fallback (`IOS_PRODUCER`, tokenless progressive itag 18).
+     * Used only after all adaptive Metrolist, PipePipe, and BravePipe extractors fail.
+     */
+    internal suspend fun metrolistProgressiveFallback(
+        videoId: String,
+        cpn: String,
+    ): PlayerResponse? {
+        val activeVisitorData = ensureVisitorData()
+        val response =
+            metrolistPlayerRequest(
+                client = METROLIST_IOS_PRODUCER,
+                videoId = videoId,
+                playlistId = null,
+                cpn = cpn,
+                signatureTimestamp = null,
+                poToken = null,
+                requestVisitorData = activeVisitorData,
+                setLogin = false,
+            ) ?: return null
+        if (response.playabilityStatus.status != "OK") return null
+        val streamingData = response.streamingData ?: return null
+        val progressive =
+            streamingData.formats
+                .orEmpty()
+                .filter { format ->
+                    val u = format.url
+                    !u.isNullOrBlank() &&
+                        format.audioSampleRate != null &&
+                        !u.contains("&n=") && !u.contains("?n=")
+                }.map { format ->
+                    val base = requireNotNull(format.url)
+                    val withCpn = if (base.contains("cpn=")) base else "$base&cpn=$cpn"
+                    format.copy(
+                        url = withCpn,
+                        signatureCipher = null,
+                        cipher = null,
+                        contentLength = contentLengthOf(withCpn) ?: format.contentLength,
+                    )
+                }
+        val sampleUrl = progressive.firstNotNullOfOrNull { it.url } ?: return null
+        if (is403Url(sampleUrl)) return null
+        ExtractSource.record(videoId, "Metrolist · IOS_PRODUCER")
+        Logger.i(TAG, "Stream extracted via Metrolist · IOS_PRODUCER progressive fallback for $videoId")
+        return response.copy(
+            streamingData = streamingData.copy(formats = progressive, adaptiveFormats = emptyList()),
+        )
     }
 
     internal suspend fun uploadedTrackPlayer(
@@ -561,18 +1043,40 @@ class Ytmusic {
         check(session.first?.let { youtubeMusicAuthorization(it) } != null) { "Sign in to YouTube Music to play this upload" }
 
         val cipherEngine = extractor.playbackCipherEngine
+        val activeVisitorData = ensureVisitorData()
         var lastResponse: PlayerResponse? = null
         repeat(2) { attempt ->
             val playerInfo = cipherEngine.playerInfo()
             check(session == Triple(cookie, authUser, pageId)) { "YouTube account changed while resolving the upload" }
-            val response = player(WEB_REMIX, videoId, playlistId, cpn, playerInfo?.signatureTimestamp).body<PlayerResponse>()
+            val poToken =
+                if (poTokenProvider.isSupported && !activeVisitorData.isNullOrBlank()) {
+                    withTimeoutOrNull(PO_TOKEN_WAIT_TIMEOUT_MS) {
+                        poTokenProvider.getPoToken(videoId, activeVisitorData, session.first)
+                    }
+                } else {
+                    null
+                }
+            val response =
+                metrolistPlayerRequest(
+                    client = METROLIST_WEB_REMIX,
+                    videoId = videoId,
+                    playlistId = playlistId,
+                    cpn = cpn,
+                    signatureTimestamp = playerInfo?.signatureTimestamp,
+                    poToken = null,
+                    requestVisitorData = activeVisitorData,
+                    setLogin = true,
+                ) ?: player(WEB_REMIX, videoId, playlistId, cpn, playerInfo?.signatureTimestamp).body<PlayerResponse>()
             check(response.playabilityStatus.status == "OK") {
                 response.playabilityStatus.reason ?: "YouTube Music could not play this upload (${response.playabilityStatus.status})"
             }
 
             val streamingData = checkNotNull(response.streamingData) { "YouTube Music returned no stream for this upload" }
             val audioFormats =
-                (streamingData.adaptiveFormats + streamingData.formats.orEmpty()).decipherWebAudioFormats { signatures, nParameters ->
+                (streamingData.adaptiveFormats + streamingData.formats.orEmpty()).decipherWebAudioFormats(
+                    cpn = cpn,
+                    poToken = poToken?.streamingDataPoToken,
+                ) { signatures, nParameters ->
                     if (playerInfo != null) {
                         cipherEngine.decode(playerInfo.playerId, signatures, nParameters)
                     } else {
@@ -591,52 +1095,12 @@ class Ytmusic {
                 return resolved
             }
             if (attempt == 0) {
-                Logger.w(TAG, "Upload stream HEAD check returned 403 for $videoId; refreshing cipher table")
+                Logger.w(TAG, "Upload stream probe returned 403 for $videoId; refreshing cipher table")
                 cipherEngine.invalidate()
+                if (poToken != null) poTokenProvider.invalidate()
             }
         }
         return checkNotNull(lastResponse) { "YouTube Music returned no playable audio for this upload" }
-    }
-
-    internal suspend fun authenticatedWebAudioPlayer(
-        videoId: String,
-        playlistId: String?,
-        cpn: String,
-    ): PlayerResponse? {
-        val session = Triple(cookie, authUser, pageId)
-        if (session.first?.let { youtubeMusicAuthorization(it) } == null) return null
-
-        val cipherEngine = extractor.playbackCipherEngine
-        repeat(2) { attempt ->
-            val playerInfo = cipherEngine.playerInfo() ?: return null
-            if (session != Triple(cookie, authUser, pageId)) return null
-            val response =
-                runCatching {
-                    player(WEB_REMIX, videoId, playlistId, cpn, playerInfo.signatureTimestamp).body<PlayerResponse>()
-                }.getOrNull() ?: return null
-            if (response.playabilityStatus.status != "OK") return null
-
-            val streamingData = response.streamingData ?: return null
-            val audioFormats =
-                runCatching {
-                    (streamingData.adaptiveFormats + streamingData.formats.orEmpty()).decipherWebAudioFormats { signatures, nParameters ->
-                        cipherEngine.decode(playerInfo.playerId, signatures, nParameters)
-                    }
-                }.getOrElse { emptyList() }
-            if (audioFormats.isEmpty() || session != Triple(cookie, authUser, pageId)) return null
-
-            val sampleUrl = audioFormats.firstNotNullOfOrNull { it.url } ?: return null
-            if (!is403Url(sampleUrl)) {
-                return response.copy(
-                    streamingData = streamingData.copy(hlsManifestUrl = null, formats = emptyList(), adaptiveFormats = audioFormats),
-                )
-            }
-            if (attempt == 0) {
-                Logger.w(TAG, "Authenticated WEB_REMIX audio HEAD check returned 403 for $videoId; refreshing cipher table")
-                cipherEngine.invalidate()
-            }
-        }
-        return null
     }
 
     suspend fun pipedStreams(
@@ -1213,11 +1677,131 @@ class Ytmusic {
             mediaHeaders.forEach { (name, value) ->
                 header(name, value)
             }
-        } else if (fallbackUserAgent != null) {
+        } else if (fallbackUserAgent != null && !YouTubeStreamUrl.isTrustedPlaybackEndpoint(url)) {
             header(HttpHeaders.UserAgent, fallbackUserAgent)
         }
     }
 
+    private data class RangeChunkResult(
+        val totalBytes: Long,
+        val receivedBytes: Long,
+        val isPartial: Boolean,
+    )
+
+    private suspend fun HttpClient.fetchBoundedChunk(
+        initialUrl: String,
+        start: Long,
+        end: Long,
+        targetPath: Path,
+        maxRetries: Int,
+        onBytesDelta: (Long) -> Unit = {},
+    ): RangeChunkResult {
+        val fileSystem = FileSystem.SYSTEM
+        val startedTrusted = YouTubeStreamUrl.isTrustedPlaybackEndpoint(initialUrl)
+        var lastError: Throwable? = null
+
+        repeat(maxRetries + 1) { attempt ->
+            if (attempt > 0) {
+                runCatching { if (fileSystem.exists(targetPath)) fileSystem.delete(targetPath) }
+                val delayMs = (500L * (1L shl (attempt - 1))).coerceAtMost(10_000L)
+                delay(delayMs)
+            }
+            try {
+                var currentUrl = initialUrl
+                var redirects = 0
+                while (true) {
+                    var nextRedirect: String? = null
+                    val result =
+                        prepareGet(currentUrl) {
+                            applyMediaHeaders(currentUrl, DOWNLOAD_USER_AGENT)
+                            header(HttpHeaders.Range, "bytes=$start-$end")
+                            header(HttpHeaders.AcceptEncoding, "identity")
+                        }.execute { response ->
+                            val channel = response.bodyAsChannel()
+                            try {
+                                val code = response.status.value
+                                if (code in 300..399) {
+                                    val location = response.headers[HttpHeaders.Location]
+                                        ?: error("Audio redirect location is missing")
+                                    val resolved = URLBuilder(currentUrl).takeFrom(location).buildString()
+                                    if (startedTrusted && !YouTubeStreamUrl.isTrustedPlaybackEndpoint(resolved)) {
+                                        throw IOException("Blocked untrusted redirect during media download")
+                                    }
+                                    nextRedirect = resolved
+                                    return@execute null
+                                }
+                                val isPartial = response.status == HttpStatusCode.PartialContent
+                                if (code >= 400) {
+                                    throw IOException("Audio range request failed with HTTP $code")
+                                }
+                                check(isPartial || (start == 0L && response.status == HttpStatusCode.OK)) {
+                                    "Unexpected HTTP $code for range bytes=$start-$end"
+                                }
+                                val contentLength = response.headers[HttpHeaders.ContentLength]?.toLongOrNull()
+                                val totalBytes: Long
+                                val expectedChunkBytes: Long?
+                                if (isPartial) {
+                                    val rangeMatch =
+                                        AUDIO_CONTENT_RANGE_REGEX.matchEntire(
+                                            response.headers[HttpHeaders.ContentRange].orEmpty().trim(),
+                                        ) ?: error("Missing or invalid Content-Range header")
+                                    val rangeStart = rangeMatch.groupValues[1].toLong()
+                                    val rangeEnd = rangeMatch.groupValues[2].toLong()
+                                    totalBytes = rangeMatch.groupValues[3].toLong()
+                                    check(rangeStart == start && rangeEnd >= rangeStart && totalBytes > start) {
+                                        "Mismatched Content-Range $rangeStart-$rangeEnd/$totalBytes for $start-$end"
+                                    }
+                                    expectedChunkBytes = rangeEnd - rangeStart + 1L
+                                } else {
+                                    totalBytes = contentLength ?: -1L
+                                    expectedChunkBytes = contentLength
+                                }
+
+                                val buffer = ByteArray(64 * 1024)
+                                var received = 0L
+                                fileSystem.sink(targetPath).buffer().use { sink ->
+                                    while (true) {
+                                        currentCoroutineContext().ensureActive()
+                                        val count = channel.readAvailable(buffer, 0, buffer.size)
+                                        if (count < 0) break
+                                        if (count == 0) continue
+                                        sink.write(buffer, 0, count)
+                                        received += count
+                                        onBytesDelta(count.toLong())
+                                    }
+                                }
+                                check(expectedChunkBytes == null || received == expectedChunkBytes) {
+                                    "Incomplete audio chunk: got $received of $expectedChunkBytes bytes"
+                                }
+                                RangeChunkResult(
+                                    totalBytes = if (totalBytes > 0L) totalBytes else received,
+                                    receivedBytes = received,
+                                    isPartial = isPartial,
+                                )
+                            } finally {
+                                channel.cancel(null)
+                            }
+                        }
+                    val target = nextRedirect ?: return requireNotNull(result)
+                    check(redirects < MAX_MEDIA_REDIRECTS) { "Exceeded redirect limit during audio download" }
+                    redirects++
+                    currentUrl = target
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+                Logger.d(TAG, "Chunk $start-$end attempt $attempt failed: ${e.message}")
+            }
+        }
+        throw lastError ?: IOException("Failed to download chunk $start-$end")
+    }
+
+    /**
+     * Downloads an audio/video media stream using Metrolist's bounded 1 MiB HTTP Range strategy
+     * (`Range: bytes=start-end`, `Accept-Encoding: identity`, manual trusted-redirect validation,
+     * and up to [parallelDownloads] concurrent 1 MiB range fetches).
+     */
     fun download(
         url: String,
         pathString: String,
@@ -1227,303 +1811,99 @@ class Ytmusic {
         channelFlow {
             val fileSystem = FileSystem.SYSTEM
             val path = pathString.toPath()
-            val downloadBufferSize = 256 * 1024
+            val tempDir = path.parent?.let { it / "temp_chunks_${path.name}" }
+                ?: throw IllegalArgumentException("Path has no parent")
 
-            with(getDownloadClient()) {
-                var lastException: Throwable? = null
-
-                // First, check if server supports Range requests
-                val supportsRange =
-                    try {
-                        val rangeResponse =
-                            head(url) {
-                                applyMediaHeaders(url, DOWNLOAD_USER_AGENT)
-                                header("Range", "bytes=0-0")
-                            }
-                        rangeResponse.headers["Content-Range"] != null ||
-                            rangeResponse.status.value in 200..299
-                    } catch (e: Exception) {
-                        false
-                    }
-
-                // Get file size
-                val fileSize =
-                    try {
-                        head(url) {
-                            applyMediaHeaders(url, DOWNLOAD_USER_AGENT)
-                        }.headers[HttpHeaders.ContentLength]?.toLong() ?: 0L
-                    } catch (e: Exception) {
-                        0L
-                    }
-
-                // If server supports Range and file is large enough, use parallel download
-                if (supportsRange && fileSize > CHUNK_SIZE * 2) {
-                    parallelDownload(
-                        url = url,
-                        path = path,
-                        fileSize = fileSize,
-                        parallelDownloads = parallelDownloads,
-                        downloadBufferSize = downloadBufferSize,
+            try {
+                fileSystem.createDirectories(tempDir)
+                val firstChunkPath = tempDir / "chunk_0.tmp"
+                val client = getDownloadClient()
+                val first =
+                    client.fetchBoundedChunk(
+                        initialUrl = url,
+                        start = 0L,
+                        end = CHUNK_SIZE - 1L,
+                        targetPath = firstChunkPath,
                         maxRetries = maxRetries,
-                        onProgress = { downloaded, speed ->
-                            trySend(Triple(false, downloaded, speed))
-                        },
-                        onComplete = { success, exception ->
-                            lastException = exception
-                            trySend(Triple(true, if (success) 1f else 0f, 0))
-                        },
                     )
-                } else {
-                    // Fallback to single-threaded download
-                    singleThreadedDownload(
-                        url = url,
-                        path = path,
-                        maxRetries = maxRetries,
-                        downloadBufferSize = downloadBufferSize,
-                        onProgress = { downloaded, speed ->
-                            trySend(Triple(false, downloaded, speed))
-                        },
-                        onComplete = { success, exception ->
-                            lastException = exception
-                            trySend(Triple(true, if (success) 1f else 0f, 0))
-                        },
-                    )
-                }
-            }
-        }
-
-    private suspend fun HttpClient.parallelDownload(
-        url: String,
-        path: Path,
-        fileSize: Long,
-        parallelDownloads: Int,
-        downloadBufferSize: Int,
-        maxRetries: Int,
-        onProgress: suspend (Float, Int) -> Unit,
-        onComplete: (Boolean, Throwable?) -> Unit,
-    ) {
-        val fileSystem = FileSystem.SYSTEM
-        val chunkSize = fileSize / parallelDownloads
-        val tempDir = path.parent?.let { it / "temp_chunks_${path.name}" } ?: throw IllegalArgumentException("Path has no parent")
-
-        try {
-            // Create temp directory
-            fileSystem.createDirectories(tempDir)
-            val tempFiles =
-                (0 until parallelDownloads).map { index ->
-                    tempDir / "chunk_$index.tmp"
+                val totalBytes = first.totalBytes
+                var downloadedBytes = first.receivedBytes
+                if (totalBytes > 0L) {
+                    trySend(Triple(false, (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f), 0))
                 }
 
-            // Download each chunk in parallel
-            coroutineScope {
-                val jobs =
-                    (0 until parallelDownloads).map { index ->
-                        val startByte = index * chunkSize
-                        val endByte = if (index == parallelDownloads - 1) fileSize - 1L else (index + 1L) * chunkSize - 1L
-
-                        launch {
-                            var attempt = 0
-                            var success = false
-
-                            while (attempt <= maxRetries && !success) {
-                                try {
-                                    if (attempt > 0) {
-                                        delay(500L * (1L shl (attempt - 1)).coerceAtMost(10000L))
-                                    }
-
-                                    prepareRequest {
-                                        url(url)
-                                        applyMediaHeaders(url, DOWNLOAD_USER_AGENT)
-                                        if (!headers.contains(HttpHeaders.Accept)) {
-                                            header(HttpHeaders.Accept, "*/*")
-                                        }
-                                        header("Range", "bytes=$startByte-$endByte")
-                                    }.execute { res ->
-                                        if (res.status.value != 206) {
-                                            throw IllegalStateException("Server returned ${res.status.value} instead of 206 for Range request")
-                                        }
-                                        val channel = res.bodyAsChannel()
-                                        fileSystem.sink(tempFiles[index]).buffer().use { sink ->
-                                            while (!channel.isClosedForRead) {
-                                                val packet = channel.readRemaining(downloadBufferSize.toLong())
-                                                while (!packet.exhausted()) {
-                                                    val bytes = packet.readByteArray()
-                                                    sink.write(bytes)
-                                                }
-                                            }
-                                        }
-                                    }
-                                    success = true
-                                    Logger.d(TAG, "Chunk $index downloaded: $startByte-$endByte")
-                                } catch (e: Exception) {
-                                    Logger.e(TAG, "Chunk $index download failed: ${e.message}")
-                                    attempt++
-                                    if (attempt > maxRetries) {
-                                        throw e
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                // Wait for all chunks and track progress
-                var completedChunks = 0
-
-                // Simplified progress tracking - emit after each chunk completes
-                jobs.forEach { job ->
-                    launch {
-                        job.join()
-                        completedChunks++
-                        val downloaded = completedChunks * chunkSize
-                        val progress = downloaded.toFloat() / fileSize.toFloat()
-                        onProgress(progress, 0)
-                    }
-                }
-
-                // Wait for all to complete
-                jobs.forEach { it.join() }
-            }
-
-            // Merge all chunks into final file
-            Logger.d(TAG, "Merging chunks into $path")
-            fileSystem.sink(path).buffer().use { finalSink ->
-                tempFiles.forEach { tempFile ->
-                    if (fileSystem.exists(tempFile)) {
-                        fileSystem.source(tempFile).use { source ->
+                if (!first.isPartial || downloadedBytes >= totalBytes) {
+                    fileSystem.sink(path).buffer().use { finalSink ->
+                        fileSystem.source(firstChunkPath).use { source ->
                             finalSink.writeAll(source)
                         }
-                        fileSystem.delete(tempFile)
                     }
+                    runCatching { fileSystem.deleteRecursively(tempDir) }
+                    Logger.d(TAG, "Bounded download completed in 1 request: $downloadedBytes bytes")
+                    trySend(Triple(true, 1f, 0))
+                    return@channelFlow
                 }
-            }
 
-            // Cleanup temp directory
-            fileSystem.delete(tempDir)
-
-            Logger.d(TAG, "Parallel download completed: $fileSize bytes")
-            onComplete(true, null)
-        } catch (e: Exception) {
-            Logger.e(TAG, "Parallel download failed: ${e.message}")
-            // Cleanup temp directory
-            try {
-                if (fileSystem.exists(tempDir)) {
-                    fileSystem.deleteRecursively(tempDir)
+                val chunkFiles = mutableListOf(firstChunkPath)
+                val remainingRanges = mutableListOf<Triple<Int, Long, Long>>()
+                var cursor = downloadedBytes
+                var index = 1
+                while (cursor < totalBytes) {
+                    val end = minOf(cursor + CHUNK_SIZE - 1L, totalBytes - 1L)
+                    remainingRanges += Triple(index, cursor, end)
+                    chunkFiles += tempDir / "chunk_$index.tmp"
+                    cursor = end + 1L
+                    index++
                 }
-            } catch (ignored: Exception) {
-                // Ignore cleanup errors
-            }
-            onComplete(false, e)
-        }
-    }
 
-    private suspend fun HttpClient.singleThreadedDownload(
-        url: String,
-        path: Path,
-        maxRetries: Int,
-        downloadBufferSize: Int,
-        onProgress: suspend (Float, Int) -> Unit,
-        onComplete: (Boolean, Throwable?) -> Unit,
-    ) {
-        val fileSystem = FileSystem.SYSTEM
-        var lastException: Throwable? = null
-        var downloadedBytes = 0L
-        var jobDone = 0
-
-        repeat(maxRetries + 1) { attempt ->
-            if (jobDone == 1) return@repeat
-
-            if (attempt > 0) {
-                try {
-                    if (fileSystem.exists(path)) {
-                        fileSystem.delete(path)
-                    }
-                } catch (e: IOException) {
-                    e.printStackTrace()
-                }
-                downloadedBytes = 0L
-                val delayMs = (500L * (1 shl (attempt - 1))).coerceAtMost(10000L)
-                Logger.d(TAG, "Retry attempt $attempt after ${delayMs}ms delay")
-                delay(delayMs)
-            }
-
-            try {
-                val length =
-                    head(url) {
-                        applyMediaHeaders(url, DOWNLOAD_USER_AGENT)
-                    }.headers[HttpHeaders.ContentLength]?.toLong() ?: 0
-
-                coroutineScope {
-                    val downloadJob =
-                        launch {
-                            runCatching {
-                                prepareRequest {
-                                    url(url)
-                                    applyMediaHeaders(url, DOWNLOAD_USER_AGENT)
-                                    if (!headers.contains(HttpHeaders.Accept)) {
-                                        header(HttpHeaders.Accept, "*/*")
-                                    }
-                                }.execute { res ->
-                                    val channel = res.bodyAsChannel()
-                                    fileSystem.sink(path).buffer().use { sink ->
-                                        while (!channel.isClosedForRead) {
-                                            val packet = channel.readRemaining(downloadBufferSize.toLong())
-                                            while (!packet.exhausted()) {
-                                                val bytes = packet.readByteArray()
-                                                sink.write(bytes)
-                                                downloadedBytes += bytes.size
-                                            }
-                                        }
+                val batchSize = parallelDownloads.coerceAtLeast(1)
+                val progressMutex = Mutex()
+                for (batch in remainingRanges.chunked(batchSize)) {
+                    coroutineScope {
+                        batch
+                            .map { (chunkIdx, start, end) ->
+                                async {
+                                    val chunkPath = tempDir / "chunk_$chunkIdx.tmp"
+                                    val result =
+                                        client.fetchBoundedChunk(
+                                            initialUrl = url,
+                                            start = start,
+                                            end = end,
+                                            targetPath = chunkPath,
+                                            maxRetries = maxRetries,
+                                        )
+                                    progressMutex.withLock {
+                                        downloadedBytes += result.receivedBytes
+                                        val progress = (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+                                        trySend(Triple(false, progress, 0))
                                     }
                                 }
-                            }.onSuccess {
-                                Logger.d(TAG, "Download completed: $downloadedBytes bytes")
-                                jobDone = 1
-                            }.onFailure { e ->
-                                Logger.e(TAG, "Download failed: ${e.message}")
-                                lastException = e
-                                jobDone = 1
-                            }
-                        }
-
-                    val emitJob =
-                        launch {
-                            var lastEmittedProgress = -1f
-                            while (jobDone < 1) {
-                                delay(200)
-                                if (length > 0) {
-                                    val progress = downloadedBytes.toFloat() / length
-                                    val progressDiff =
-                                        if (progress > lastEmittedProgress) {
-                                            progress - lastEmittedProgress
-                                        } else {
-                                            lastEmittedProgress - progress
-                                        }
-                                    if (progressDiff >= 0.01f || progress >= 1f) {
-                                        val elapsedSeconds = (downloadedBytes / 1024.0) / 200.0
-                                        val speed = if (elapsedSeconds > 0) (downloadedBytes / elapsedSeconds / 1024).toInt() else 0
-                                        lastEmittedProgress = progress
-                                        onProgress(progress, speed)
-                                    }
-                                }
-                            }
-                        }
-
-                    downloadJob.join()
-                    emitJob.cancel()
+                            }.awaitAll()
+                    }
                 }
+
+                fileSystem.sink(path).buffer().use { finalSink ->
+                    chunkFiles.forEach { chunkFile ->
+                        if (fileSystem.exists(chunkFile)) {
+                            fileSystem.source(chunkFile).use { source ->
+                                finalSink.writeAll(source)
+                            }
+                            fileSystem.delete(chunkFile)
+                        }
+                    }
+                }
+                runCatching { fileSystem.deleteRecursively(tempDir) }
+                Logger.d(TAG, "Bounded parallel download completed: $downloadedBytes / $totalBytes bytes")
+                trySend(Triple(true, 1f, 0))
+            } catch (e: CancellationException) {
+                runCatching { if (fileSystem.exists(tempDir)) fileSystem.deleteRecursively(tempDir) }
+                throw e
             } catch (e: Exception) {
-                Logger.e(TAG, "Download attempt $attempt failed: ${e.message}")
-                lastException = e
-                if (attempt == maxRetries) {
-                    jobDone = 1
-                }
+                Logger.e(TAG, "Bounded download failed: ${e.message}")
+                runCatching { if (fileSystem.exists(tempDir)) fileSystem.deleteRecursively(tempDir) }
+                trySend(Triple(true, 0f, 0))
             }
         }
-
-        Logger.d(TAG, "Download finished: $downloadedBytes bytes")
-        val isSuccess = lastException == null && downloadedBytes > 0
-        onComplete(isSuccess, lastException)
-    }
 
     suspend fun is403Url(url: String): Boolean {
         return try {
@@ -1534,22 +1914,41 @@ class Ytmusic {
                 val response =
                     client.head(currentUrl) {
                         applyMediaHeaders(currentUrl)
+                        header(HttpHeaders.AcceptEncoding, "identity")
                     }
                 val code = response.status.value
                 if (code in 300..399) {
                     val location = response.headers[HttpHeaders.Location] ?: return true
-                    if (startedTrustedMedia && !YouTubeStreamUrl.isTrustedPlaybackEndpoint(location)) {
+                    val resolved = URLBuilder(currentUrl).takeFrom(location).buildString()
+                    if (startedTrustedMedia && !YouTubeStreamUrl.isTrustedPlaybackEndpoint(resolved)) {
                         Logger.w("Auth", "Blocked untrusted redirect while probing media stream")
                         return true
                     }
-                    currentUrl = location
+                    currentUrl = resolved
                     return@repeat
+                }
+                if (code in 200..299) return false
+                // Some GVS edges reject HEAD with 403/405 while accepting bounded Range GET requests.
+                if (code == 403 || code == 405) {
+                    val rangeOk =
+                        client
+                            .prepareGet(currentUrl) {
+                                applyMediaHeaders(currentUrl)
+                                header(HttpHeaders.Range, "bytes=0-0")
+                                header(HttpHeaders.AcceptEncoding, "identity")
+                            }.execute { getResp ->
+                                getResp.bodyAsChannel().cancel(null)
+                                getResp.status.value in 200..299
+                            }
+                    return !rangeOk
                 }
                 return code in 400..499
             }
             true
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            Logger.d(TAG, "HEAD check failed: ${e.message}")
+            Logger.d(TAG, "Media URL probe failed: ${e.message}")
             true
         }
     }

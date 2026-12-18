@@ -6,6 +6,7 @@ import kotlinx.serialization.Serializable
 data class Context(
     val client: Client,
     val thirdParty: ThirdParty? = null,
+    val user: User? = null,
 ) {
     @Serializable
     data class Client(
@@ -19,6 +20,8 @@ data class Context(
         val visitorData: String?,
         val osName: String? = null,
         val osVersion: String?,
+        val androidSdkVersion: String? = null,
+        val platform: String? = null,
         val timeZone: String? = null,
         val utcOffsetMinutes: Int? = null,
     )
@@ -26,5 +29,10 @@ data class Context(
     @Serializable
     data class ThirdParty(
         val embedUrl: String,
+    )
+
+    @Serializable
+    data class User(
+        val onBehalfOfUser: String? = null,
     )
 }

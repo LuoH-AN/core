@@ -11,6 +11,7 @@ data class PlayerBody(
     val cpn: String?,
     val contentCheckOk: Boolean = true,
     val racyCheckOk: Boolean = true,
+    val videoCheckOk: Boolean? = null,
     val playbackContext: PlaybackContext? = null,
     val serviceIntegrityDimensions: ServiceIntegrityDimensions? = null,
 ) {
@@ -26,8 +27,8 @@ data class PlayerBody(
     ) {
         @Serializable
         data class ContentPlaybackContext(
-            val html5Preference: String = "HTML5_PREF_WANTS",
-            val signatureTimestamp: Int = 20073,
+            val html5Preference: String? = "HTML5_PREF_WANTS",
+            val signatureTimestamp: Int? = 20073,
         )
     }
 }
