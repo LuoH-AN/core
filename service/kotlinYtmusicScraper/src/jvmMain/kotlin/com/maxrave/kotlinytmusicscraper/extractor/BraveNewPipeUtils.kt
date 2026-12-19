@@ -5,6 +5,7 @@ import com.maxrave.domain.utils.YouTubeStreamUrl
 import com.maxrave.kotlinytmusicscraper.models.YouTubeClient
 import com.maxrave.kotlinytmusicscraper.utils.YOUTUBE_MUSIC_ORIGIN
 import com.maxrave.kotlinytmusicscraper.utils.youtubeMusicAuthorization
+import com.maxrave.ktorext.network.applyAppNetwork
 import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.schabi.newpipe.extractor.downloader.Downloader
@@ -26,6 +27,7 @@ internal fun List<Pair<Int, String>>.hasAudioItag(): Boolean = this.any { it.fir
 private val streamHealthCheckClient: OkHttpClient by lazy {
     OkHttpClient
         .Builder()
+        .applyAppNetwork()
         .followRedirects(false)
         .followSslRedirects(false)
         .build()
@@ -116,6 +118,7 @@ class BraveNewPipeDownloaderImpl(
     private val client =
         OkHttpClient
             .Builder()
+            .applyAppNetwork()
             .proxy(proxy)
             .build()
 

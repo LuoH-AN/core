@@ -1,15 +1,13 @@
 package com.maxrave.media3.network
 
-import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.repository.StreamRepository
 import com.maxrave.domain.utils.YouTubeStreamUrl
+import com.maxrave.ktorext.network.applyAppNetwork
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Response
 import okhttp3.logging.HttpLoggingInterceptor
 import java.io.IOException
-import java.net.InetSocketAddress
-import java.net.Proxy
 import kotlin.time.Duration.Companion.seconds
 
 /**
@@ -51,27 +49,15 @@ internal class YouTubeMediaAuthInterceptor(
     }
 }
 
-internal fun DataStoreManager.toMediaProxy(): Proxy? =
-    getJVMProxy()?.let {
-        Proxy(
-            when (it.type) {
-                DataStoreManager.ProxyType.PROXY_TYPE_HTTP -> Proxy.Type.HTTP
-                DataStoreManager.ProxyType.PROXY_TYPE_SOCKS -> Proxy.Type.SOCKS
-            },
-            InetSocketAddress(it.host, it.port),
-        )
-    }
-
 internal fun buildMediaOkHttpClient(
-    proxy: Proxy?,
     streamRepository: StreamRepository,
     logHeaders: Boolean,
 ): OkHttpClient =
     OkHttpClient
         .Builder()
+        .applyAppNetwork()
         .connectTimeout(30.seconds)
         .readTimeout(30.seconds)
-        .proxy(proxy)
         .apply {
             if (logHeaders) {
                 addInterceptor(
