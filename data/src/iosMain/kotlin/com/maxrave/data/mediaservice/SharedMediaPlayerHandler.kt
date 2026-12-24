@@ -1,3 +1,22 @@
+/*
+ * SimpMusic - https://github.com/maxrave-dev/SimpMusic
+ * Copyright (C) 2023-present maxrave-dev and contributors
+ *
+ * Licensed under the GNU General Public License v3.0 with additional terms
+ * under section 7 (see the LICENSE file). In short:
+ * - Do not use this code in closed-source or non-GPL software. Any software
+ *   that includes it and is distributed must be released, with its full
+ *   source code, under the GPL v3.
+ * - Keep this notice intact and show "Based on SimpMusic by maxrave-dev"
+ *   in the app's About or Credits screen.
+ * - Give modified versions a different name, application ID and icon, and do
+ *   not use the SimpMusic name or logo.
+ * - Do not use this code to train, fine-tune or evaluate AI models.
+ *
+ * Violations will be reported, including DMCA takedown notices to the
+ * hosting service or app store.
+ */
+
 package com.maxrave.data.mediaservice
 
 import com.maxrave.common.ASC
@@ -290,6 +309,7 @@ class SharedMediaPlayerHandler(
     private val dislikedSongs = DislikedSongs(player)
     private val pauseWhenMuted = PauseWhenMuted(player)
     private val longTrackResume = LongTrackResume(player, playbackPositionRepository)
+    private val heardTrack = HeardTrack(player)
 
     // SponsorBlock skip segments
     private val _skipSegments: MutableStateFlow<List<SponsorSkipSegments>?> = MutableStateFlow<List<SponsorSkipSegments>?>(null)
@@ -1065,6 +1085,7 @@ class SharedMediaPlayerHandler(
                     val intervalMs = if (AppOnScreen.onScreen.value) tickIntervalMs else OFF_SCREEN_TICK_MS
                     delay(intervalMs.milliseconds)
                     longTrackResume.onTick()
+                    heardTrack.onTick()
                     _simpleMediaState.value = SimpleMediaState.Progress(smoothedPosition(player.currentPosition))
                     updateMacOSElapsedTime()
                     sinceLastPositionSaveMs += intervalMs
@@ -1075,7 +1096,7 @@ class SharedMediaPlayerHandler(
                         // Riding the existing 5s tick instead of adding one: the scrobble point is
                         // half the track or four minutes, so five seconds of granularity is plenty
                         // and the 100ms loop stays as cheap as it was.
-                        scrobbler.onProgress(player.currentPosition)
+                        scrobbler.onProgress(player.currentPosition, player.isPlaying)
                     }
                 }
             }
@@ -1157,16 +1178,19 @@ class SharedMediaPlayerHandler(
             }
 
             PlayerEvent.Next -> {
+                scrobbler.onSkipped()
                 resetCrossfade()
                 player.seekToNext()
             }
 
             PlayerEvent.Previous -> {
+                scrobbler.onSkipped()
                 resetCrossfade()
                 player.seekToPrevious()
             }
 
             PlayerEvent.SkipToPrevious -> {
+                scrobbler.onSkipped()
                 resetCrossfade()
                 player.seekToPreviousMediaItem()
             }
@@ -1405,6 +1429,7 @@ class SharedMediaPlayerHandler(
     }
 
     override fun playMediaItemInMediaSource(index: Int) {
+        scrobbler.onSkipped()
         dislikedSongs.onChosen(
             queueData.value.data.listTracks
                 .getOrNull(index)
@@ -2402,6 +2427,7 @@ class SharedMediaPlayerHandler(
         type: String,
         index: Int?,
     ) {
+        scrobbler.onSkipped()
         val track =
             when (anyTrack) {
                 is Track -> anyTrack
@@ -2815,6 +2841,7 @@ class SharedMediaPlayerHandler(
     }
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
+        coroutineScope.launch { scrobbler.onPlayingChanged(isPlaying, player.currentPosition) }
         _controlState.value = _controlState.value.copy(isPlaying = isPlaying)
         if (isPlaying) {
             pauseWhenMuted.onPlaying()
@@ -2853,7 +2880,9 @@ class SharedMediaPlayerHandler(
         Logger.w(TAG, "Checking current state before transition ${simpleMediaState.value}")
         val lastPlayed = nowPlayingState.value.songEntity
         val currentState = simpleMediaState.value
-        if (currentState is SimpleMediaState.Progress &&
+        val listenEnded = heardTrack.onTransition(nowPlayingState.value.mediaItem.mediaId, mediaItem?.mediaId)
+        if (listenEnded &&
+            currentState is SimpleMediaState.Progress &&
             lastPlayed != null &&
             lastPlayed.durationSeconds > 0 &&
             lastPlayed.videoId != dislikedSongs.unheardVideoId
@@ -3087,6 +3116,9 @@ class SharedMediaPlayerHandler(
         _controlState.update {
             it.copy(isCrossfading = isCrossfading)
         }
+        // teal.fm's short-track rule allows for a fade only when one really ran.
+        if (isCrossfading) coroutineScope.launch { scrobbler.onCrossfadeStarted() }
+        if (!isCrossfading) coroutineScope.launch { scrobbler.onCrossfadeEnded() }
         // A radio batch lands 1–3 s after the transition that asked for it, which with crossfade on
         // is mid-fade, and the adapters refuse to trim while fading (the fade remembers the track it
         // may revert to as a playlist POSITION). Retry the moment the fade ends, or users with
