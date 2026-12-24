@@ -63,6 +63,8 @@ import com.maxrave.kotlinytmusicscraper.models.response.DownloadProgress
 import com.maxrave.kotlinytmusicscraper.models.response.PlayerResponse
 import com.maxrave.kotlinytmusicscraper.models.response.RemoteConfig
 import com.maxrave.kotlinytmusicscraper.utils.YOUTUBE_MUSIC_ORIGIN
+import com.maxrave.kotlinytmusicscraper.utils.parseCookieString
+import com.maxrave.kotlinytmusicscraper.utils.sha1
 import com.maxrave.kotlinytmusicscraper.utils.youtubeMusicAuthorization
 import com.maxrave.ktorext.curl.CurlLogger
 import com.maxrave.ktorext.encoding.brotli
