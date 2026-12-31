@@ -19,6 +19,7 @@
 
 package com.maxrave.data.di.loader
 
+import com.maxrave.common.AppIdentity
 import com.maxrave.media3.di.loadMediaService
 import com.maxrave.data.librarysync.LibrarySyncPhoneRepositoryImpl
 import com.maxrave.data.librarysync.SyncApplier
@@ -26,12 +27,17 @@ import com.maxrave.data.librarysync.SyncEngine
 import com.maxrave.data.librarysync.SyncedSettings
 import com.maxrave.data.loginsync.LoginSyncSenderRepositoryImpl
 import com.maxrave.data.loginsync.LoginSyncStore
+import com.maxrave.data.watch.WatchLibraryRepositoryImpl
+import com.maxrave.data.watch.WatchRepositoryImpl
+import com.maxrave.domain.manager.WatchInbox
 import com.maxrave.domain.repository.LibrarySyncPhoneRepository
 import com.maxrave.domain.repository.LibrarySyncRepository
 import com.maxrave.domain.repository.LoginSyncSenderRepository
+import com.maxrave.domain.repository.WatchLibraryRepository
 import org.koin.core.context.loadKoinModules
 import org.simpmusic.loginsync.LoginSyncClient
 import org.simpmusic.loginsync.PairedSyncClient
+import org.koin.dsl.bind
 import org.koin.dsl.module
 
 actual fun loadMediaService() {
@@ -41,7 +47,7 @@ actual fun loadMediaService() {
 actual fun loadLoginSyncModule() {
     loadKoinModules(
         module {
-            single { LoginSyncStore(get(), get(), get()) }
+            single { LoginSyncStore(get(), get()) }
             single<LoginSyncSenderRepository> { LoginSyncSenderRepositoryImpl(get(), LoginSyncClient()) }
             // Library sync (#2663): this phone drives every round with the computer it is paired with.
             single { SyncedSettings(get(), get()) }
@@ -50,6 +56,16 @@ actual fun loadLoginSyncModule() {
                 LibrarySyncPhoneRepositoryImpl(get(), get(), get(), get(), get(), get(), get(), PairedSyncClient())
             }
             single<LibrarySyncRepository> { get<LibrarySyncPhoneRepository>() }
+            // The Wear OS app's own side; the phone's is in repositoryModule.
+            single {
+                WatchLibraryRepositoryImpl(
+                    getOrNull(), get(), get(), get(), get(), get(), get(), get(), get(),
+                    get<AppIdentity>().versionName,
+                )
+            } bind WatchLibraryRepository::class
+            single<WatchInbox> {
+                if (get<AppIdentity>().isWatch) get<WatchLibraryRepositoryImpl>() else get<WatchRepositoryImpl>()
+            }
         },
     )
 }

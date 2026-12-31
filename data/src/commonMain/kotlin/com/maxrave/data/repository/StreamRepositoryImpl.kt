@@ -57,6 +57,8 @@ import kotlinx.coroutines.flow.update
 internal class StreamRepositoryImpl(
     private val localDataSource: LocalDataSource,
     private val youTube: YouTube,
+    /** The watch: AAC is what its audio chip can play by itself. */
+    private val aacOnly: Boolean = false,
 ) : StreamRepository {
     /**
      * The quality the links stored in a song's row were resolved for, so a quality changed on the same
@@ -231,6 +233,7 @@ internal class StreamRepositoryImpl(
                 emit(null)
                 return@flow
             }
+            val wantedMimeType = audioMimeType ?: "audio/mp4".takeIf { aacOnly }
             // Playback on mobile data takes the mobile-data quality when one is set (Media quality page).
             val metered = !isDownloading && isOnMeteredNetwork()
             val itag =
@@ -314,10 +317,10 @@ internal class StreamRepositoryImpl(
                     val audioTwinItag = ITAG.highQualityTwinOf(itag)
                     // Only a caller that names a decodable audio type (iOS/AVFoundation) narrows the choice;
                     // with none, Android and Desktop pick exactly as before.
-                    val compatibleAudio = if (audioMimeType == null) formatList else
-                        formatList.filter { it.isAudio && it.mimeType?.startsWith(audioMimeType) == true }
+                    val compatibleAudio = if (wantedMimeType == null) formatList else
+                        formatList.filter { it.isAudio && it.mimeType?.startsWith(wantedMimeType) == true }
                     val audioFormat =
-                        if (audioMimeType == null) {
+                        if (wantedMimeType == null) {
                             formatList.find { it.itag == itag }
                                 ?: audioTwinItag?.let { twin -> formatList.find { it.itag == twin } }
                                 ?: formatList.find { it.isAudio }
@@ -344,7 +347,20 @@ internal class StreamRepositoryImpl(
                         if (format == null) { emit(null); return@onSuccess }
                     }
                     if (format == null) {
-                        format = formatList.lastOrNull { it.url.isNullOrEmpty().not() }
+                        format =
+                            if (isVideo || muxed) {
+                                formatList.lastOrNull { it.url.isNullOrEmpty().not() }
+                            } else {
+                                // Many music videos have no 256 kbps sound: step down to the best there is. A stream with
+                                // sound and picture (HLS among them) only when no sound file is left, and never a
+                                // picture-only one, which is silent as a song (#3168).
+                                formatList.filter { it.isAudio }.maxByOrNull { it.bitrate }
+                                    ?: response.streamingData?.formats?.lastOrNull { it.url.isNullOrEmpty().not() }
+                            }
+                        if (format == null && !isVideo && !muxed) {
+                            emit(null)
+                            return@onSuccess
+                        }
                     }
                     if (muxed) {
                         format = formatList

@@ -58,6 +58,7 @@ import com.maxrave.kotlinytmusicscraper.models.body.SubscribeBody
 import com.maxrave.kotlinytmusicscraper.models.body.NextBody
 import com.maxrave.kotlinytmusicscraper.models.body.PerformCommentActionBody
 import com.maxrave.kotlinytmusicscraper.models.body.PlayerBody
+import com.maxrave.kotlinytmusicscraper.models.body.ResolveUrlBody
 import com.maxrave.kotlinytmusicscraper.models.body.SearchBody
 import com.maxrave.kotlinytmusicscraper.models.response.DownloadProgress
 import com.maxrave.kotlinytmusicscraper.models.response.PlayerResponse
@@ -84,7 +85,6 @@ import io.ktor.client.plugins.defaultRequest
 import io.ktor.client.plugins.logging.DEFAULT
 import io.ktor.client.plugins.logging.LogLevel
 import io.ktor.client.plugins.logging.Logging
-import io.ktor.client.call.body
 import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.client.request.accept
 import io.ktor.client.request.get
@@ -1716,6 +1716,19 @@ class Ytmusic {
             GetSearchSuggestionsBody(
                 context = client.toContext(locale, visitorData),
                 input = input,
+            ),
+        )
+    }
+
+    suspend fun resolveUrl(
+        client: YouTubeClient,
+        url: String,
+    ) = httpClient.post("navigation/resolve_url") {
+        ytClient(client)
+        setBody(
+            ResolveUrlBody(
+                context = client.toContext(locale, visitorData),
+                url = url,
             ),
         )
     }

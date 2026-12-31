@@ -23,11 +23,13 @@ import com.maxrave.common.MERGING_DATA_TYPE
 import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.data.model.browse.album.Track
 import com.maxrave.domain.data.model.cookie.CookieItem
+import com.maxrave.domain.data.model.mediaService.QueueSource
 import com.maxrave.domain.data.player.GenericMediaItem
 import com.maxrave.domain.data.player.GenericMediaMetadata
 import com.maxrave.domain.utils.MusicVideoType
 import com.maxrave.domain.utils.connectArtists
 import com.maxrave.domain.utils.toListName
+import com.maxrave.domain.utils.toTrack
 import kotlinx.datetime.DateTimeUnit
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.TimeZone
@@ -104,7 +106,7 @@ fun SongEntity.toGenericMediaItem(): GenericMediaItem {
                 description = if (isSong) MERGING_DATA_TYPE.SONG else MERGING_DATA_TYPE.VIDEO,
             ),
         customCacheKey = this.videoId,
-    )
+    ).asRow(toTrack(), QueueSource.CONTEXT)
 }
 
 fun Track.toGenericMediaItem(): GenericMediaItem {
@@ -133,7 +135,7 @@ fun Track.toGenericMediaItem(): GenericMediaItem {
                 description = if (isSong) MERGING_DATA_TYPE.SONG else MERGING_DATA_TYPE.VIDEO,
             ),
         customCacheKey = this.videoId,
-    )
+    ).asRow(this, QueueSource.CONTEXT)
 }
 
 fun CookieItem.Content.toNetscapeFormat(includeSubdomains: Boolean = true): String {

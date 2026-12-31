@@ -80,6 +80,7 @@ import com.maxrave.kotlinytmusicscraper.models.response.SimpMusicChartResponse
 import com.maxrave.kotlinytmusicscraper.models.response.TidalSearchResponse
 import com.maxrave.kotlinytmusicscraper.models.response.TidalOAuthResponse
 import com.maxrave.kotlinytmusicscraper.models.response.RemoteConfig
+import com.maxrave.kotlinytmusicscraper.models.response.ResolveUrlResponse
 import com.maxrave.kotlinytmusicscraper.models.response.toLikeStatus
 import com.maxrave.kotlinytmusicscraper.models.response.toListAccountInfo
 import com.maxrave.kotlinytmusicscraper.models.simpmusic.FdroidResponse
@@ -150,7 +151,6 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import okio.Path
 import kotlin.jvm.JvmInline
 import kotlin.math.abs
 import kotlin.math.round
@@ -179,12 +179,6 @@ class YouTube {
     private val tidalTokenMutex = Mutex()
     private var tidalAccessToken: String? = null
     private var tidalTokenExpiresAt: Long = 0L
-
-    var cookiePath: Path?
-        get() = ytMusic.cookiePath
-        set(value) {
-            ytMusic.cookiePath = value
-        }
 
     /**
      * Set the locale and language for YouTube Music
@@ -2351,6 +2345,19 @@ class YouTube {
             val FILTER_PODCAST: SearchFilter = SearchFilter("EgWKAQJQAWoIEBAQERADEBU%3D")
         }
     }
+
+    /**
+     * The page of YouTube Music a link of its own opens, null for a link that leads to none.
+     * Only links of music.youtube.com: one of www.youtube.com comes back as it was sent.
+     */
+    suspend fun resolveUrl(url: String) =
+        runCatching {
+            ytMusic
+                .resolveUrl(WEB_REMIX, url)
+                .body<ResolveUrlResponse>()
+                .endpoint
+                ?.browseEndpoint
+        }
 
     suspend fun getYTMusicSearchSuggestions(query: String) =
         runCatching {

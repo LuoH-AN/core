@@ -49,6 +49,7 @@ import com.maxrave.domain.manager.DataStoreManager.Values.AI_PROVIDER_GEMINI
 import com.maxrave.domain.manager.DataStoreManager.Values.FALSE
 import com.maxrave.domain.manager.DataStoreManager.Values.GITHUB
 import com.maxrave.domain.manager.DataStoreManager.Values.LOCAL_PLAYLIST_FILTER_OLDER_FIRST
+import com.maxrave.domain.manager.DataStoreManager.Values.LONGEST_AGENT_INSTRUCTIONS
 import com.maxrave.domain.manager.DataStoreManager.Values.PROXY_TYPE_HTTP
 import com.maxrave.domain.manager.DataStoreManager.Values.PROXY_TYPE_SOCKS
 import com.maxrave.domain.manager.DataStoreManager.Values.REPEAT_ALL
@@ -401,15 +402,22 @@ internal class DataStoreManagerImpl(
             preferences[RECENT_SONG_POSITION_KEY] ?: "0"
         }
 
+    override val recentRowId =
+        settingsDataStore.data.map { preferences ->
+            preferences[RECENT_ROW_ID_KEY] ?: 0L
+        }
+
     override suspend fun saveRecentSong(
         mediaId: String,
         position: Long,
+        rowId: Long,
     ) {
         Logger.d("saveRecentSong", "$mediaId $position")
         withContext(Dispatchers.IO) {
             settingsDataStore.edit { settings ->
                 settings[RECENT_SONG_MEDIA_ID_KEY] = mediaId
                 settings[RECENT_SONG_POSITION_KEY] = position.toString()
+                settings[RECENT_ROW_ID_KEY] = rowId
             }
         }
     }
@@ -1537,6 +1545,32 @@ internal class DataStoreManagerImpl(
             preferences[AI_API_KEY] ?: ""
         }
 
+    override suspend fun setExaApiKey(apiKey: String) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[EXA_API_KEY] = apiKey
+            }
+        }
+    }
+
+    override val exaApiKey: Flow<String> =
+        settingsDataStore.data.map { preferences ->
+            preferences[EXA_API_KEY] ?: ""
+        }
+
+    override suspend fun setAgentInstructions(instructions: String) {
+        withContext(Dispatchers.IO) {
+            settingsDataStore.edit { settings ->
+                settings[AGENT_INSTRUCTIONS] = instructions.trim().take(LONGEST_AGENT_INSTRUCTIONS)
+            }
+        }
+    }
+
+    override val agentInstructions: Flow<String> =
+        settingsDataStore.data.map { preferences ->
+            preferences[AGENT_INSTRUCTIONS] ?: ""
+        }
+
     override val useAITranslation: Flow<String> =
         settingsDataStore.data.map { preferences ->
             preferences[USE_AI_TRANSLATION] ?: FALSE
@@ -2236,6 +2270,7 @@ internal class DataStoreManagerImpl(
         val SAVE_RECENT_SONG = stringPreferencesKey("save_recent_song")
         val RECENT_SONG_MEDIA_ID_KEY = stringPreferencesKey("recent_song_media_id")
         val RECENT_SONG_POSITION_KEY = stringPreferencesKey("recent_song_position")
+        val RECENT_ROW_ID_KEY = longPreferencesKey("recent_row_id")
         val SHUFFLE_KEY = stringPreferencesKey("shuffle_key")
         val REPEAT_KEY = stringPreferencesKey("repeat_key")
         val SEND_BACK_TO_GOOGLE = stringPreferencesKey("send_back_to_google")
@@ -2338,6 +2373,8 @@ internal class DataStoreManagerImpl(
         val VISITOR_DATA = stringPreferencesKey("visitor_data")
         val AI_PROVIDER = stringPreferencesKey("ai_provider")
         val AI_API_KEY = stringPreferencesKey("ai_gemini_api_key")
+        val EXA_API_KEY = stringPreferencesKey("exa_api_key")
+        val AGENT_INSTRUCTIONS = stringPreferencesKey("agent_instructions")
 
         val CUSTOM_MODEL_ID = stringPreferencesKey("custom_model_id")
         val CUSTOM_OPENAI_BASE_URL = stringPreferencesKey("custom_openai_base_url")

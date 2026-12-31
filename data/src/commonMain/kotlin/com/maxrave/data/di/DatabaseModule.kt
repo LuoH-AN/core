@@ -22,7 +22,10 @@ package com.maxrave.data.di
 import DatabaseDao
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.sqlite.SQLiteDriver
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
+import androidx.sqlite.execSQL
+import com.maxrave.common.AppIdentity
 import com.maxrave.data.dataStore.DataStoreManagerImpl
 import com.maxrave.data.dataStore.createDataStoreInstance
 import com.maxrave.data.dataStore.createLocalDataStore
@@ -45,9 +48,20 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import org.koin.dsl.module
 import org.simpmusic.aiservice.AiClient
+import org.simpmusic.aiservice.Lookup
 import org.simpmusic.lyrics.SimpMusicLyricsClient
 import kotlin.time.ExperimentalTime
 import org.simpmusic.autoeq.AutoEq
+
+/** How much of the database each connection keeps in memory; null leaves it at SQLite's 2 MB. Room opens five of them. */
+var databaseCacheKb: Int? = null
+
+private class CacheLimitedDriver(
+    private val driver: SQLiteDriver,
+    private val cacheKb: Int,
+) : SQLiteDriver by driver {
+    override fun open(fileName: String) = driver.open(fileName).also { it.execSQL("PRAGMA cache_size = -$cacheKb") }
+}
 
 @OptIn(ExperimentalTime::class)
 val databaseModule =
@@ -60,7 +74,7 @@ val databaseModule =
             getDatabaseBuilder(
                 get<Converters>()
             )
-                .setDriver(BundledSQLiteDriver())
+                .setDriver(BundledSQLiteDriver().let { driver -> databaseCacheKb?.let { CacheLimitedDriver(driver, it) } ?: driver })
                 .setQueryCoroutineContext(Dispatchers.IO)
                 .build()
         }
@@ -77,7 +91,7 @@ val databaseModule =
             SyncPrefs(createLibrarySyncDataStore())
         }
         single(createdAtStart = true) {
-            SyncChangeRecorder(get<SyncDao>(), get<SyncPrefs>())
+            SyncChangeRecorder(get<SyncDao>(), get<SyncPrefs>(), always = get<AppIdentity>().isWatch)
         }
         // LocalDataSource
         single(createdAtStart = true) {
@@ -127,6 +141,10 @@ val databaseModule =
 
         single(createdAtStart = true) {
             AiClient()
+        }
+
+        single {
+            Lookup()
         }
 
         single(createdAtStart = true) {

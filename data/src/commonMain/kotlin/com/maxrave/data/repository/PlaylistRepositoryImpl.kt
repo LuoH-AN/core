@@ -35,6 +35,7 @@ import com.maxrave.domain.data.entities.PlaylistEntity
 import com.maxrave.domain.data.entities.SetVideoIdEntity
 import com.maxrave.domain.data.entities.SongEntity
 import com.maxrave.domain.data.entities.YourYouTubePlaylistList
+import com.maxrave.domain.data.model.browse.LinkedPage
 import com.maxrave.domain.data.model.browse.album.Track
 import com.maxrave.domain.data.model.browse.playlist.Author
 import com.maxrave.domain.data.model.browse.playlist.PlaylistBrowse
@@ -67,6 +68,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.lastOrNull
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.datetime.LocalDateTime
 import com.maxrave.domain.mediaservice.handler.DownloadHandler
 import org.koin.mp.KoinPlatform.getKoin
@@ -79,6 +81,9 @@ import com.maxrave.domain.utils.isLive
 import com.maxrave.ktorext.network.AppNetwork
 import com.maxrave.data.network.isOnMeteredNetwork
 import com.maxrave.domain.data.entities.PendingDownloadEntity
+
+/** A link waits this long to learn whose its list is. After that it opens as a playlist, as it always has. */
+private const val LINK_ANSWER_LIMIT_MS = 5_000L
 
 internal class PlaylistRepositoryImpl(
     private val dataStoreManager: DataStoreManager,
@@ -527,6 +532,8 @@ internal class PlaylistRepositoryImpl(
                         var continueParam =
                             result.getPlaylistContinuation()
                         var count = 0
+                        val hasMorePages = continueParam != null
+                        var complete = true
                         Logger.d("getPlaylistData", "playlist data: ${listContent.size}")
                         Logger.d("getPlaylistData", "continueParam: $continueParam")
 //                        else {
@@ -556,12 +563,16 @@ internal class PlaylistRepositoryImpl(
                                                 )
                                             } ?: emptyList()
                                     listContent.addAll(dataMore.map { it.toTrack() })
+                                    // Answered, but with nothing this can read. The page of suggestions many
+                                    // playlists end with (sectionListContinuation) holds none of its songs.
+                                    if (dataMore.isEmpty() && values.continuationContents?.sectionListContinuation == null) complete = false
                                     continueParam =
                                         values.getPlaylistContinuation()
                                     count++
                                 }.onFailure {
                                     Logger.e("getPlaylistData", "Error: ${it.message}")
                                     continueParam = null
+                                    complete = false
                                     count++
                                 }
                         }
@@ -575,6 +586,8 @@ internal class PlaylistRepositoryImpl(
                                                 addAll(listContent)
                                             },
                                         trackCount = (playlist.trackCount + listContent.size),
+                                        // More pages, but no song read on the first: the ones that belong there are missing.
+                                        complete = complete && (!hasMorePages || playlist.tracks.isNotEmpty()),
                                     ),
                                 ),
                             )
@@ -704,6 +717,40 @@ internal class PlaylistRepositoryImpl(
                     }
             }
         }.flowOn(Dispatchers.IO)
+
+    override suspend fun getLinkedPage(listId: String): LinkedPage =
+        withContext(Dispatchers.IO) {
+            withTimeoutOrNull(LINK_ANSWER_LIMIT_MS) {
+                linkedPage(
+                    listId,
+                    pageOf = { id ->
+                        localDataSource.getAlbumByPlaylist(id)?.browseId
+                            ?: youTube
+                                .resolveUrl("https://music.youtube.com/playlist?list=$id")
+                                .onFailure { Logger.w("getLinkedPage", "No answer about $id: ${it.message}") }
+                                .getOrNull()
+                                ?.browseId
+                    },
+                    albumsOf = { id ->
+                        youTube
+                            .customQuery(browseId = "VL$id", setLogin = true)
+                            .getOrNull()
+                            ?.contents
+                            ?.twoColumnBrowseResultsRenderer
+                            ?.secondaryContents
+                            ?.sectionListRenderer
+                            ?.contents
+                            ?.firstOrNull()
+                            ?.musicPlaylistShelfRenderer
+                            ?.contents
+                            ?.flatMap { row -> row.musicResponsiveListItemRenderer?.flexColumns.orEmpty() }
+                            ?.mapNotNull { column -> column.musicResponsiveListItemFlexColumnRenderer.toAlbum()?.id }
+                            ?.toSet()
+                            .orEmpty()
+                    },
+                )
+            } ?: linkedPage(listId, pageOf = { null }, albumsOf = { emptySet() })
+        }
 
     override fun getLibraryPlaylist(): Flow<List<PlaylistsResult>?> =
         flow {

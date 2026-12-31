@@ -26,6 +26,7 @@ import com.maxrave.data.db.MusicDatabase
 import com.maxrave.data.librarysync.SyncChangeRecorder
 import com.maxrave.data.librarysync.SyncKind
 import com.maxrave.data.librarysync.newSyncId
+import com.maxrave.domain.data.entities.AgentMemoryEntity
 import com.maxrave.domain.data.entities.AlbumEntity
 import com.maxrave.domain.data.entities.ArtistEntity
 import com.maxrave.domain.data.entities.ArtistMotionEntity
@@ -63,6 +64,8 @@ import com.maxrave.domain.utils.FilterState
 import com.maxrave.domain.utils.isLive
 import kotlinx.datetime.LocalDateTime
 import com.maxrave.domain.data.entities.PendingDownloadEntity
+import com.maxrave.domain.data.entities.WatchDeviceEntity
+import com.maxrave.domain.data.entities.WatchItemEntity
 
 /** SQLite caps bind parameters per statement; stay well under it when deleting in bulk. */
 private const val DELETE_BATCH_SIZE = 400
@@ -109,7 +112,9 @@ internal class LocalDataSource(
 
     suspend fun getCanvasSong(max: Int) = databaseDao.getCanvasSong(max)
 
-    suspend fun getSongByListVideoIdFull(primaryKeyList: List<String>) = databaseDao.getSongByListVideoIdFull(primaryKeyList)
+    /** In parts, since the query answers 1000 songs at most. */
+    suspend fun getSongByListVideoIdFull(primaryKeyList: List<String>): List<SongEntity> =
+        primaryKeyList.distinct().chunked(1000).flatMap { databaseDao.getSongByListVideoIdFull(it) }
 
     suspend fun getDownloadedSongs(
         limit: Int,
@@ -399,6 +404,8 @@ internal class LocalDataSource(
 
     suspend fun getAlbum(albumId: String) = databaseDao.getAlbum(albumId)
 
+    suspend fun getAlbumByPlaylist(playlistId: String) = databaseDao.getAlbumByPlaylist(playlistId)
+
     fun getAlbumAsFlow(albumId: String) = databaseDao.getAlbumAsFlow(albumId)
 
     suspend fun getLikedAlbums(
@@ -513,6 +520,15 @@ internal class LocalDataSource(
         val syncId = if (syncRecorder.active()) databaseDao.getLocalPlaylist(id)?.syncId else null
         databaseDao.deleteLocalPlaylist(id)
         syncId?.let { syncRecorder.playlistDeleted(it) }
+    }
+
+    suspend fun deleteLocalPlaylistNamed(
+        id: Long,
+        title: String,
+    ): Boolean {
+        val deleted = databaseDao.deleteLocalPlaylistNamed(id, title) ?: return false
+        if (syncRecorder.active()) deleted.syncId?.let { syncRecorder.playlistDeleted(it) }
+        return true
     }
 
     suspend fun updateLocalPlaylistTitle(
@@ -633,6 +649,63 @@ internal class LocalDataSource(
 
     suspend fun replaceCarPinnedPlaylists(playlists: List<CarPinnedPlaylistEntity>) = databaseDao.replaceCarPinnedPlaylists(playlists)
 
+    fun getWatchItemsAsFlow() = databaseDao.getWatchItemsAsFlow()
+
+    suspend fun getWatchItems() = databaseDao.getWatchItems()
+
+    suspend fun getWatchItem(key: String) = databaseDao.getWatchItem(key)
+
+    suspend fun insertWatchItem(item: WatchItemEntity) = databaseDao.insertWatchItem(item)
+
+    suspend fun deleteWatchItem(key: String) = databaseDao.deleteWatchItem(key)
+
+    suspend fun updateWatchItemShown(
+        key: String,
+        shown: Boolean,
+    ) = databaseDao.updateWatchItemShown(key, shown)
+
+    suspend fun updateWatchItemDownload(
+        key: String,
+        download: Boolean,
+        changedAt: Long,
+    ) = databaseDao.updateWatchItemDownload(key, download, changedAt)
+
+    suspend fun takeOverWatchItemDownload(
+        key: String,
+        download: Boolean,
+        changedAt: Long,
+    ): Boolean = databaseDao.takeOverWatchItemDownload(key, download, changedAt) > 0
+
+    suspend fun followWatchItems(items: List<WatchItemEntity>) = databaseDao.followWatchItems(items)
+
+    suspend fun updateWatchItemProgress(
+        key: String,
+        readyCount: Int,
+        readyBytes: Long,
+    ) = databaseDao.updateWatchItemProgress(key, readyCount, readyBytes)
+
+    /**
+     * Writes what a fresh lookup of [item] found; the user's choices and the watch's progress stay as they
+     * are. Nothing is written when another number of most played songs was chosen meanwhile.
+     */
+    suspend fun updateWatchItemTracks(item: WatchItemEntity) =
+        databaseDao.updateWatchItemTracks(item.itemKey, item.sourceId, item.title, item.subtitle, item.thumbnail, item.tracks, item.tracksAt)
+
+    suspend fun orderWatchItems(keys: List<String>) = databaseDao.orderWatchItems(keys)
+
+    fun getWatchDeviceAsFlow() = databaseDao.getWatchDeviceAsFlow()
+
+    suspend fun getWatchDevice() = databaseDao.getWatchDevice()
+
+    suspend fun getWatchDevice(nodeId: String) = databaseDao.getWatchDevice(nodeId)
+
+    suspend fun insertWatchDevice(device: WatchDeviceEntity) = databaseDao.insertWatchDevice(device)
+
+    suspend fun updateWatchUpdateError(
+        nodeId: String,
+        error: String?,
+    ) = databaseDao.updateWatchUpdateError(nodeId, error)
+
     fun getRecognizedSongs() = databaseDao.getRecognizedSongs()
 
     /** Saves [song] and drops all but the [limit] recognized last. */
@@ -650,6 +723,14 @@ internal class LocalDataSource(
     ) = databaseDao.deleteRecognizedSong(title, artist)
 
     suspend fun deleteRecognizedSongs() = databaseDao.deleteRecognizedSongs()
+
+    fun getAgentMemories() = databaseDao.getAgentMemories()
+
+    suspend fun insertAgentMemory(memory: AgentMemoryEntity): Long = databaseDao.insertAgentMemory(memory)
+
+    suspend fun deleteAgentMemory(id: Long) = databaseDao.deleteAgentMemory(id)
+
+    suspend fun deleteAgentMemories() = databaseDao.deleteAgentMemories()
 
     fun getEqualizerPresets() = databaseDao.getEqualizerPresets()
 
@@ -753,43 +834,21 @@ internal class LocalDataSource(
         limit = limit,
     )
 
-    suspend fun getPlaylistPairSongByOffset(
-        playlistId: Long,
-        offset: Int,
-        filterState: FilterState,
-    ) = if (filterState == FilterState.CustomOrder) {
-        databaseDao.getPlaylistPairSongByOffset(
-            playlistId,
-            offset * 50,
-        )
-    } else if (filterState == FilterState.Title) {
-        databaseDao.getPlaylistPairSongByTitle(
-            playlistId,
-            offset * 50,
-        )
-    } else {
-        null
-    }
-
-    suspend fun getPlaylistPairSongByTime(
+    /** Every row of the playlist in [filterState]'s order. Newer first is the playlist's own order turned round. */
+    suspend fun getPlaylistRows(
         playlistId: Long,
         filterState: FilterState,
-        localDateTime: LocalDateTime,
-    ) = if (filterState == FilterState.OlderFirst) {
-        databaseDao.getPlaylistPairSongByOlderFirst(
-            playlistId,
-            localDateTime,
-        )
-    } else if (filterState == FilterState.NewerFirst) {
-        databaseDao.getPlaylistPairSongByNewerFirst(
-            playlistId,
-            localDateTime,
-        )
-    } else {
-        null
-    }
+    ): List<PairSongLocalPlaylist> =
+        when (filterState) {
+            FilterState.CustomOrder, FilterState.OlderFirst -> databaseDao.getAllPlaylistPairSongByPosition(playlistId)
+            FilterState.NewerFirst -> databaseDao.getAllPlaylistPairSongByPosition(playlistId).asReversed()
+            FilterState.Title -> databaseDao.getAllPlaylistPairSongByTitle(playlistId)
+        }
 
-    suspend fun getNewestPlaylistPairSong(playlistId: Long) = databaseDao.getNewestPlaylistPairSong(playlistId)
+    suspend fun setPlaylistOrder(
+        playlistId: Long,
+        rowIds: List<Int>,
+    ): Boolean = databaseDao.setPlaylistOrder(playlistId, rowIds).also { if (it) syncRecorder.playlistOrder(playlistId) }
 
     suspend fun moveSongInPlaylist(
         playlistId: Long,
