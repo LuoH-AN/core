@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="liked">已喜欢</string>
+    <string name="like">喜欢</string>
+    <string name="radio">电台</string>
+    <string name="repeat_one">单曲循环</string>
+    <string name="repeat_all">列表循环</string>
+    <string name="repeat_off">关闭循环</string>
+    <string name="shuffle">随机播放</string>
+    <string name="home">首页</string>
+    <string name="search">搜索</string>
+    <string name="library">媒体库</string>
+    <string name="available_online">可在线播放</string>
+    <string name="songs">歌曲</string>
+    <string name="favorites">喜欢的歌曲</string>
+    <string name="playlists">播放列表</string>
+    <string name="track">首歌曲</string>
+    <string name="download">下载</string>
+    <string name="downloaded">已下载</string>
+    <string name="view_count">%1$s 次观看</string>
+    <string name="song">歌曲</string>
+    <string name="play_all">全部播放</string>
+    <string name="pinned">已固定</string>
+    <string name="quick_add">快捷添加</string>
+    <string name="quick_add_done">已添加到 %1$s</string>
+    <string name="quick_add_not_set">请在 SimpMusic 的 Android Auto 设置中选择快捷添加播放列表</string>
+    <string name="quick_add_failed">无法添加此歌曲</string>
+    <string name="nothing_playing">暂无播放内容</string>
+    <plurals name="n_song">
+        <item quantity="other">%d 首歌曲</item>
+    </plurals>
+</resources>
